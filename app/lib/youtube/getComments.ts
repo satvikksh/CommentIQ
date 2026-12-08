@@ -1,171 +1,69 @@
-import axios from "axios";
+import { youtubeRequest } from "./client";
 
-import youtube from "./client";
-import { getYouTubeConfig } from "./config";
-import { YouTubeRequestError } from "./errors";
-
-export interface YouTubeComment {
-  id: string;
-  author: string;
-  authorProfileImage: string;
-  text: string;
-  likeCount: number;
-  publishedAt: string;
-}
-
-interface YouTubeCommentThreadItem {
+interface CommentItem {
   id: string;
   snippet: {
-    topLevelComment: {
-      snippet: {
-        authorDisplayName: string;
-        authorProfileImageUrl: string;
-        textDisplay: string;
-        likeCount: number;
-        publishedAt: string;
-      };
-    };
+    authorDisplayName?: string;
+    authorProfileImageUrl?: string;
+    authorChannelId?: { value: string };
+    textOriginal?: string;
+    textDisplay?: string;
+    parentId?: string;
+    likeCount?: number;
+    publishedAt?: string;
+    updatedAt?: string;
   };
 }
 
-interface YouTubeCommentThreadsResponse {
-  items?: YouTubeCommentThreadItem[];
+interface ThreadItem {
+  snippet: { topLevelComment: CommentItem; totalReplyCount?: number };
+}
+
+interface Page<T> {
+  items?: T[];
   nextPageToken?: string;
 }
 
-function classifyCommentError(error: unknown, videoId: string): never {
-  if (axios.isAxiosError(error)) {
-    const data = error.response?.data as {
-      error?: {
-        message?: string;
-        errors?: Array<{ reason?: string; message?: string }>;
-      };
-    } | undefined;
-    const reason = data?.error?.errors?.[0]?.reason;
-    const message = data?.error?.message ?? error.message;
+export type YouTubeComment = ReturnType<typeof normalizeComment>;
 
-    console.error("[YouTube] commentThreads request failed", {
-      videoId,
-      status: error.response?.status,
-      reason,
-      message,
-    });
-
-    if (reason === "commentsDisabled") {
-      throw new YouTubeRequestError(
-        "YOUTUBE_COMMENTS_DISABLED",
-        "Comments disabled",
-        403,
-        "Comments are disabled for this video."
-      );
-    }
-
-    if (reason === "keyInvalid" || reason === "badRequest") {
-      throw new YouTubeRequestError(
-        "YOUTUBE_INVALID_API_KEY",
-        "Invalid YouTube API key",
-        401,
-        "YouTube rejected the configured API key."
-      );
-    }
-
-    if (reason === "quotaExceeded" || reason === "dailyLimitExceeded") {
-      throw new YouTubeRequestError(
-        "YOUTUBE_QUOTA_EXCEEDED",
-        "YouTube quota exceeded",
-        429,
-        "The configured YouTube API project has exceeded its quota."
-      );
-    }
-
-    if (!error.response) {
-      throw new YouTubeRequestError(
-        "YOUTUBE_NETWORK_ERROR",
-        "Network error while contacting YouTube",
-        503,
-        error.message
-      );
-    }
-
-    throw new YouTubeRequestError(
-      "YOUTUBE_API_ERROR",
-      "YouTube API request failed",
-      error.response.status,
-      message
-    );
-  }
-
-  throw error;
+function normalizeComment({ id, snippet }: CommentItem, replyCount?: number) {
+  return {
+    id,
+    author: snippet.authorDisplayName ?? null,
+    authorProfileImage: snippet.authorProfileImageUrl ?? null,
+    authorChannelId: snippet.authorChannelId?.value ?? null,
+    parentId: snippet.parentId ?? null,
+    text: snippet.textOriginal ?? snippet.textDisplay ?? "",
+    likeCount: snippet.likeCount ?? 0,
+    replyCount: replyCount ?? null,
+    publishedAt: snippet.publishedAt ?? null,
+    updatedAt: snippet.updatedAt ?? null,
+  };
 }
 
-export async function getComments(
-  videoId: string,
-  maxResults = 100
-) {
-  const { apiKey, baseUrl } = getYouTubeConfig();
-  const comments: YouTubeComment[] = [];
-
-  let nextPageToken: string | undefined;
-
-  while (comments.length < maxResults) {
-    const pageSize = Math.min(100, maxResults - comments.length);
-    let data: YouTubeCommentThreadsResponse;
-
-    try {
-      console.log("[YouTube] sending commentThreads request", {
-        endpoint: "/commentThreads",
-        baseUrl,
-        videoId,
-        maxResults: pageSize,
-        hasPageToken: Boolean(nextPageToken),
-      });
-
-      const response = await youtube.get<YouTubeCommentThreadsResponse>("/commentThreads", {
-        baseURL: baseUrl,
-        params: {
-          part: "snippet",
-          videoId,
-          maxResults: pageSize,
-          pageToken: nextPageToken,
-          textFormat: "plainText",
-          key: apiKey,
-        },
-      });
-
-      data = response.data;
-
-      console.log("[YouTube] commentThreads response received", {
-        videoId,
-        status: response.status,
-        itemCount: data.items?.length ?? 0,
-        hasNextPage: Boolean(data.nextPageToken),
-      });
-    } catch (error) {
-      classifyCommentError(error, videoId);
-    }
-
-    const items = data.items ?? [];
-
-    for (const item of items) {
-      const comment =
-        item.snippet.topLevelComment.snippet;
-
-      comments.push({
-        id: item.id,
-        author: comment.authorDisplayName,
-        authorProfileImage: comment.authorProfileImageUrl,
-        text: comment.textDisplay,
-        likeCount: comment.likeCount,
-        publishedAt: comment.publishedAt,
-      });
-    }
-
-    if (!data.nextPageToken) {
-      break;
-    }
-
-    nextPageToken = data.nextPageToken;
+export async function getCommentPage(videoId: string, maxResults: number, pageToken?: string, parentId?: string) {
+  const params = { part: "snippet", maxResults, pageToken, textFormat: "plainText" };
+  if (parentId) {
+    const page = await youtubeRequest<Page<CommentItem>>("comments", { ...params, parentId });
+    return { comments: (page.items ?? []).map((comment) => normalizeComment(comment)), nextPageToken: page.nextPageToken };
   }
+  const page = await youtubeRequest<Page<ThreadItem>>("commentThreads", { ...params, videoId });
+  return {
+    comments: (page.items ?? []).map(({ snippet }) => normalizeComment(snippet.topLevelComment, snippet.totalReplyCount)),
+    nextPageToken: page.nextPageToken,
+  };
+}
 
-  return comments;
+export async function getComments(videoId: string, maxResults = 100) {
+  const comments = new Map<string, YouTubeComment>();
+  const tokens = new Set<string>();
+  let token: string | undefined;
+  do {
+    const page = await getCommentPage(videoId, Math.min(100, maxResults - comments.size), token);
+    for (const comment of page.comments) comments.set(comment.id, comment);
+    token = page.nextPageToken;
+    if (token && tokens.has(token)) throw new Error("YouTube returned a repeated page token.");
+    if (token) tokens.add(token);
+  } while (token && comments.size < maxResults);
+  return [...comments.values()].slice(0, maxResults);
 }

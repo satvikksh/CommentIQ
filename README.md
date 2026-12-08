@@ -1,36 +1,276 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# CommentIQ
 
-## Getting Started
+CommentIQ turns public YouTube comments into a searchable analysis and audit trail. Each report keeps the original comments returned by YouTube, their available metadata, and the category and sentiment assigned by OpenRouter. The workbench includes history, bookmarks, private saved reports, exports, and account settings.
 
-First, run the development server:
+## Setup
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+Use Node.js 22.12 or later and a MongoDB replica set. Install the existing dependencies with `npm ci`. The install generates the Prisma client from `app/prisma/schema.prisma`.
+
+Configure the application in `.env.local` or through the deployment environment.
+
+| Variable | Purpose |
+| --- | --- |
+| `DATABASE_URL` | MongoDB replica-set connection URL used by Prisma and Better Auth |
+| `BETTER_AUTH_SECRET` | A strong, stable secret for auth sessions, guest cookies, and hashed rate-limit keys |
+| `BETTER_AUTH_URL` | Canonical application origin, using HTTPS in production |
+| `BETTER_AUTH_TRUSTED_ORIGINS` | Optional comma-separated list of additional exact origins, without spaces. Better Auth already trusts `BETTER_AUTH_URL` |
+| `YOUTUBE_API_KEY` | YouTube Data API v3 credentials |
+| `YOUTUBE_API_BASE_URL` | YouTube Data API v3 base URL, typically `https://www.googleapis.com/youtube/v3` |
+| `OPENROUTER_API_KEY` | OpenRouter credentials |
+| `OPENROUTER_BASE_URL` | Defaults to `https://openrouter.ai/api/v1` |
+| `OPENROUTER_MODEL` | Preferred model ID, for example `openrouter/free` |
+| `OPENROUTER_FALLBACK_MODELS` | Optional comma-separated models from the live catalog. Absent and duplicate models are skipped |
+| `OPENROUTER_ALLOW_PAID` | Optional explicit opt-in. Leave unset for free models and zero-priced routing |
+| `TRUSTED_IP_HEADER` | Use a single-IP header overwritten by your trusted ingress. Set this in production to enable network rate limits. The per-guest and per-account limits apply independently |
+| `PASSWORD_RESET_WEBHOOK_URL` | HTTPS email webhook. It receives `email`, `name`, and `resetUrl` in JSON and should acknowledge acceptance with a 2xx response |
+| `PASSWORD_RESET_WEBHOOK_SECRET` | Optional Bearer token for the password-reset webhook |
+| `ANALYSIS_WORKER_SECRET` | Secret shared by the application and optional background worker |
+| `ANALYSIS_WORKER_URL` | Optional worker application origin. Defaults to `BETTER_AUTH_URL` |
+| `REPORT_PDF_FONT` | Optional server-local TTF or OTF path. Choose a font covering the scripts needed by PDF readers |
+
+Run `npm run dev` for local development. For a production process, use `npm run build` followed by `npm start`.
+
+For local development on port 3001, set `BETTER_AUTH_URL=http://localhost:3001` in `.env.local` and restart with `npm run dev -- --port 3001`. Development also trusts `http://localhost:3000`. In production, set `BETTER_AUTH_URL` to the public HTTPS origin and add other exact origins through `BETTER_AUTH_TRUSTED_ORIGINS` only if needed.
+
+## MongoDB migration
+
+Review the schema on a staging copy and back up the existing database. Prisma uses `db push` for MongoDB. Supply the target connection through the command’s environment because Prisma CLI loads `.env`, while Next.js also loads `.env.local`.
+
+```sh
+npx prisma validate --schema app/prisma/schema.prisma
+npx prisma db push --schema app/prisma/schema.prisma
+npx prisma generate --schema app/prisma/schema.prisma
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Use the regular push without `--force-reset` or `--accept-data-loss`. This change adds guest usage, analysis jobs, comment bookmarks, and rate-limit buckets. It adds optional columns and indexes to existing collections, including video snapshots, comment metadata, classification coverage, and account terms acceptance. Existing comment and analysis IDs remain valid. New comment row IDs derive from the report ID and the actual YouTube comment ID, so retrying a page or batch cannot insert a duplicate into that report. Prior reports keep the classifications they already stored, and any missing labels appear as unclassified.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+On MongoDB 5.1 or later, enable expiry on the new rate-limit index after pushing the schema. This removes only expired request counter buckets.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+```javascript
+db.runCommand({
+  collMod: "request_limit",
+  index: { keyPattern: { expiresAt: 1 }, expireAfterSeconds: 0 }
+})
+```
 
-## Learn More
+[MongoDB TTL index documentation](https://www.mongodb.com/docs/manual/core/index-ttl/)
 
-To learn more about Next.js, take a look at the following resources:
+## How reports and quota work
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+- Guests receive a signed HTTP-only browser cookie. MongoDB stores the counter and reservations. An atomic transaction reserves a slot and creates the idempotent job. An analysis consumes a slot only when collection has finished and every fetched comment has a valid category and sentiment. Failed jobs and incomplete classifications release it. A separate summary failure leaves the classified report available.
+- Signing up or logging in transfers eligible guest reports and active jobs to that account. Subsequent analyses are saved to its private history and subject to service rate limits. Signing out preserves the browser’s guest quota. Saved-report links open for the owning account.
+- Each YouTube page and AI batch is checkpointed. The processing page advances and polls the job. Run `npm run worker` alongside the app to keep progressing jobs when the browser closes. Multiple clients can poll safely because a lease protects each step. Interrupted steps can resume when their lease expires. Idle jobs expire after 24 hours and release guest reservations.
+- YouTube metadata and comments retain separate public, fetched, and classified counts. The reply option includes publicly available replies within the same selected comment limit. OpenRouter receives comment IDs and text, with classifications validated and joined by ID. One primary category and independent sentiment are recorded per classified comment. Remaining rows stay available under Unclassified.
+- Counts come from the database. Summaries use classification totals and a bounded sample grouped by category. The explorer uses database pagination, independent filters, search by text or author, and stable sorting. CSV and JSON preserve multilingual text. CSV output prefixes spreadsheet-formula cells. PDF uses the configured font’s character coverage.
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Verification
 
-## Deploy on Vercel
+```sh
+npm run lint
+npm run typecheck
+npm run build
+```
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+The integration suite uses a disposable loopback MongoDB replica set with the database name `commentiq_qa`. Push the schema to that test database and run the production build before starting the suite. Provide its connection string via `COMMENTIQ_TEST_DATABASE_URL`. Optionally set `COMMENTIQ_TEST_CHROME` to your Chrome executable to run the browser checks. The suite starts its own test application and provider fixtures and uses unique account and job IDs.
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+```sh
+COMMENTIQ_TEST_DATABASE_URL='mongodb://127.0.0.1:27971/commentiq_qa?replicaSet=commentiqQa' \
+  npm run test:integration
+```
+
+The tests exercise credential validation, sessions, account ownership, password-reset delivery through the test webhook, reset token consumption, guest reservations, retries, claim on signup, 10/100/500/1,000 comment workloads, replies, deduplication, multilingual text, category and sentiment filters, bookmarks, exports, and deletion. With Chrome configured, the suite also checks desktop, tablet, and phone layouts, theme persistence, the guest-quota dialog, filter controls, and workspace navigation.
+
+The rebuild passed lint, TypeScript, Prisma validation, the production build, and the integration suite on a temporary MongoDB replica set. Chrome checks passed at desktop, tablet, and mobile widths down to 320 pixels. Provider responses were controlled in the integration suite. The live YouTube check is recorded below.
+
+## Issues addressed
+
+- Missing model labels silently counted as neutral and category counts had no reliable mapping back to the original comments.
+- Guest analyses were temporary, cookie-based counts could race, and routing blocked guest processing and results pages.
+- The processing page showed estimated progress, input options did not drive analysis, and historical results omitted comment category filters.
+- Model response errors could leak provider details. Model selection now checks availability and pricing before use.
+- Registration used generated IDs that MongoDB rejected. Better Auth now lets Prisma issue the existing ObjectId format.
+- Password reset could appear successful without a configured mail provider. Reset now requires a working webhook and revokes old sessions after a successful update.
+- PDF report content used colors that were difficult to read and font assets failed under Turbopack. Exports now include the matching original comments.
+- Several navigation destinations were dead ends. Account analytics, notifications, reports, profiles, and bookmarks now have working routes.
+
+## Deployment status
+
+The supplied YouTube key returned HTTP 200 for live video metadata and a page of ten unique public comments with a continuation token. OpenRouter returned HTTP 401 for the supplied key. Its public catalog lists `openrouter/free`, while the supplied `qwen/qwen3-235b-a22b-2507:free` fallback is absent. Rotate the OpenRouter key and select a listed free fallback if you want a second model. Configure the password-reset email webhook for delivery in your environment. [OpenRouter model catalog](https://openrouter.ai/docs/api/api-reference/models/get-models)
+
+Guest cookies identify a browser session. Clearing them or using another device creates a separate guest session. PDF Unicode display depends on font support. Report-ready notifications currently appear in the app. The existing email notifications preference is stored for deployments that add email delivery.
+
+## File inventory
+
+The removed files were superseded by the rebuilt analysis, navigation, and dashboard flows, or were empty scaffolding.
+
+<details>
+<summary>Modified files (48)</summary>
+
+- `README.md`
+- `app/(auth)/forgot-password/page.tsx`
+- `app/(auth)/login/page.tsx`
+- `app/(auth)/register/page.tsx`
+- `app/(auth)/reset-password/page.tsx`
+- `app/analyze/page.tsx`
+- `app/api/analyze/route.ts`
+- `app/api/bookmark/route.ts`
+- `app/api/dashboard/route.ts`
+- `app/api/export/csv/route.ts`
+- `app/api/export/json/route.ts`
+- `app/api/export/pdf/route.ts`
+- `app/api/history/[id]/route.ts`
+- `app/api/history/route.ts`
+- `app/api/profile/route.ts`
+- `app/api/report/share/route.ts`
+- `app/api/settings/route.ts`
+- `app/api/youtube/comments/route.ts`
+- `app/api/youtube/video/route.ts`
+- `app/components/analysis/ExportActions.tsx`
+- `app/components/layout/Footer.tsx`
+- `app/components/layout/Navbar.tsx`
+- `app/dashboard/page.tsx`
+- `app/globals.css`
+- `app/history/page.tsx`
+- `app/layout.tsx`
+- `app/lib/ai/analyzeComments.ts`
+- `app/lib/ai/prompt.ts`
+- `app/lib/ai/schema.ts`
+- `app/lib/anonymousUsage.ts`
+- `app/lib/auth/auth.ts`
+- `app/lib/auth/client.ts`
+- `app/lib/auth/server.ts`
+- `app/lib/export.ts`
+- `app/lib/openrouter/chat.ts`
+- `app/lib/openrouter/client.ts`
+- `app/lib/youtube/client.ts`
+- `app/lib/youtube/extractVideoId.ts`
+- `app/lib/youtube/getComments.ts`
+- `app/lib/youtube/getVideo.ts`
+- `app/page.tsx`
+- `app/prisma/schema.prisma`
+- `app/processing/page.tsx`
+- `app/results/page.tsx`
+- `app/services/youtube.service.ts`
+- `app/settings/page.tsx`
+- `next.config.ts`
+- `package.json`
+
+</details>
+
+<details>
+<summary>Added files (45)</summary>
+
+- `app/(auth)/layout.tsx`
+- `app/ai/page.tsx`
+- `app/bookmarks/page.tsx`
+- `app/components/analysis/AnalysisForm.tsx`
+- `app/components/analysis/BookmarkedComment.tsx`
+- `app/components/analysis/CommentCard.tsx`
+- `app/components/analysis/ProgressView.tsx`
+- `app/components/analysis/ResultsExplorer.tsx`
+- `app/components/auth/AuthForm.tsx`
+- `app/components/dashboard/HistoryView.tsx`
+- `app/components/dashboard/MarkRead.tsx`
+- `app/components/dashboard/ProfileForm.tsx`
+- `app/components/dashboard/ReportCharts.tsx`
+- `app/components/dashboard/SettingsForm.tsx`
+- `app/components/layout/Brand.tsx`
+- `app/components/layout/ThemeControl.tsx`
+- `app/components/layout/Workbench.tsx`
+- `app/components/layout/Workspace.tsx`
+- `app/dashboard/account/page.tsx`
+- `app/dashboard/analytics/page.tsx`
+- `app/dashboard/notifications/page.tsx`
+- `app/dashboard/reports/page.tsx`
+- `app/error.tsx`
+- `app/lib/analysis-contract.ts`
+- `app/lib/auth/report-owner.ts`
+- `app/lib/auth/validation.ts`
+- `app/lib/category-label.ts`
+- `app/lib/export-route.ts`
+- `app/lib/preferences.ts`
+- `app/lib/request-policy.ts`
+- `app/lib/server-theme.ts`
+- `app/lib/theme.ts`
+- `app/profile/page.tsx`
+- `app/report/[id]/page.tsx`
+- `app/reports/page.tsx`
+- `app/results/loading.tsx`
+- `app/services/analysis-job.ts`
+- `app/services/dashboard.service.ts`
+- `app/services/report.service.ts`
+- `app/terms/page.tsx`
+- `proxy.ts`
+- `scripts/analysis-worker.mjs`
+- `tests/browser.mjs`
+- `tests/fixtures.mjs`
+- `tests/integration.mjs`
+
+</details>
+
+<details>
+<summary>Removed files (61)</summary>
+
+- `app/ai/clustering.ts`
+- `app/ai/embeddings.ts`
+- `app/ai/sentiment.ts`
+- `app/ai/summary.ts`
+- `app/components/analysis/AnalysisOptions.tsx`
+- `app/components/analysis/AnalysisProgress.tsx`
+- `app/components/analysis/AnalysisSummary.tsx`
+- `app/components/analysis/AnalyzeButton.tsx`
+- `app/components/analysis/AnalyzeHeader.tsx`
+- `app/components/analysis/CategoryCard.tsx`
+- `app/components/analysis/CategoryGrid.tsx`
+- `app/components/analysis/CommentList.tsx`
+- `app/components/analysis/CommentsTable.tsx`
+- `app/components/analysis/ProcessingStatus.tsx`
+- `app/components/analysis/ProgressCard.tsx`
+- `app/components/analysis/SentimentCommentSections.tsx`
+- `app/components/analysis/SummaryCard.tsx`
+- `app/components/analysis/UrlInput.tsx`
+- `app/components/analysis/VideoCard.tsx`
+- `app/components/analysis/VideoPreview.tsx`
+- `app/components/dashboard/AIInsights.tsx`
+- `app/components/dashboard/ActivityFeed.tsx`
+- `app/components/dashboard/AnalysisChart.tsx`
+- `app/components/dashboard/CategoryChart.tsx`
+- `app/components/dashboard/DashboardHeader.tsx`
+- `app/components/dashboard/EmptyState.tsx`
+- `app/components/dashboard/ErrorState.tsx`
+- `app/components/dashboard/LoadingSkeleton.tsx`
+- `app/components/dashboard/MobileSidebar.tsx`
+- `app/components/dashboard/Notifications.tsx`
+- `app/components/dashboard/QuickActions.tsx`
+- `app/components/dashboard/RecentAnalysis.tsx`
+- `app/components/dashboard/RecentComments.tsx`
+- `app/components/dashboard/SentimentChart.tsx`
+- `app/components/dashboard/Sidebar.tsx`
+- `app/components/dashboard/StatsCards.tsx`
+- `app/components/dashboard/TopCategories.tsx`
+- `app/components/dashboard/TopNavbar.tsx`
+- `app/components/dashboard/UserProfile.tsx`
+- `app/components/dashboard/WelcomeBanner.tsx`
+- `app/components/home/CTA.tsx`
+- `app/components/home/FAQ.tsx`
+- `app/components/home/Features.tsx`
+- `app/components/home/Hero.tsx`
+- `app/components/home/HowItWorks.tsx`
+- `app/components/layout/Container.tsx`
+- `app/components/layout/DashboardLayout.tsx`
+- `app/components/layout/Sidebar.tsx`
+- `app/lib/ai.ts`
+- `app/lib/ai/mergeResults.ts`
+- `app/lib/auth.ts`
+- `app/lib/db.ts`
+- `app/lib/utils/chunkArray.ts`
+- `app/lib/youtube.ts`
+- `app/services/analysis.service.ts`
+- `app/services/comment.service.ts`
+- `app/types/analysis.ts`
+- `app/types/api.ts`
+- `app/types/comment.ts`
+- `app/types/youtube.ts`
+- `middleware.ts`
+
+</details>

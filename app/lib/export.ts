@@ -1,75 +1,67 @@
-import PDFDocument from "pdfkit";
-import { PassThrough } from "stream";
+import type { Comment, Prisma } from "@prisma/client";
+import { categoryLabels, type Category } from "./analysis-contract";
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function buildAnalysisCsv(analysis: any) {
-  const rows: string[] = [];
-  rows.push("Section,Value");
-  rows.push(`Title,${escapeCsv(analysis.title ?? "")}`);
-  rows.push(`Summary,${escapeCsv(analysis.summary ?? "")}`);
-  rows.push(`Overall Sentiment,${escapeCsv(analysis.overallSentiment ?? "")}`);
-  rows.push(`Total Comments,${analysis.totalComments ?? 0}`);
-  rows.push(`Analyzed Chunks,${analysis.analyzedChunks ?? 0}`);
-  rows.push("\nCategory,Count,Summary");
+type Report = Prisma.AnalysisGetPayload<{ include: { video: true; categories: true; comments: true } }>;
+type ExportReport = Pick<Report, "title" | "createdAt" | "video" | "videoSnapshot" | "summary" | "categories" | "comments" |
+  "totalComments" | "classifiedCount" | "overallSentiment" | "status" | "aiMetadata">;
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  (analysis.categories ?? []).forEach((category: any) => {
-    rows.push(`${escapeCsv(category.name)},${category.count},${escapeCsv(category.summary ?? "")}`);
-  });
-
-  return rows.join("\n");
+export function escapeCsv(value: unknown) {
+  const raw = value instanceof Date ? value.toISOString() : String(value ?? "");
+  const safe = /^[\s\p{Cf}\p{Cc}]*[=+@\-＝＋＠－]|^[\t\r\n]/u.test(raw) ? "'" + raw : raw;
+  return '"' + safe.replace(/"/g, '""') + '"';
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function buildAnalysisJson(analysis: any) {
-  return JSON.stringify(analysis, null, 2);
+function category(comment: Comment) {
+  return comment.category ? categoryLabels[comment.category as Category] ?? comment.category : "Unclassified";
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export async function buildAnalysisPdf(analysis: any) {
-  const doc = new PDFDocument({ size: "A4", margin: 40 });
-  const stream = new PassThrough();
-  const chunks: Buffer[] = [];
+export function buildAnalysisCsv(analysis: ExportReport) {
+  const rows = [[
+    "YouTube comment ID", "Author", "Text", "Category", "Sentiment", "Likes", "Replies", "Published at", "Updated at", "Tags", "Language", "Parent comment ID", "Classification status",
+  ], ...analysis.comments.map((comment) => [
+    comment.youtubeId, comment.author, comment.text, category(comment), comment.sentiment, comment.likeCount,
+    comment.replyCount, comment.publishedAt, comment.sourceUpdatedAt, Array.isArray(comment.tags) ? comment.tags.join(", ") : "",
+    comment.language, comment.parentId, comment.classificationStatus ?? (comment.category && comment.sentiment ? "completed" : "unclassified"),
+  ])];
+  return "\uFEFF" + rows.map((row) => row.map(escapeCsv).join(",")).join("\r\n");
+}
 
-  doc.pipe(stream);
-  doc.fontSize(22).fillColor("#ef4444").text("CommentIQ Analysis Report", { align: "center" });
-  doc.moveDown();
-  doc.fontSize(12).fillColor("#ffffff").text(`Title: ${analysis.title ?? "Untitled"}`);
-  doc.text(`Video: ${analysis.video?.title ?? "Unknown"}`);
-  doc.text(`Date: ${new Date(analysis.createdAt).toLocaleString()}`);
-  doc.text(`Total Comments: ${analysis.totalComments ?? 0}`);
-  doc.text(`Overall Sentiment: ${analysis.overallSentiment ?? "Unknown"}`);
-  doc.moveDown();
-  doc.fontSize(14).fillColor("#f8fafc").text("Summary", { underline: true });
-  doc.moveDown(0.5);
-  doc.fontSize(11).fillColor("#e2e8f0").text(analysis.summary ?? "No summary available", { lineGap: 4 });
-  doc.moveDown();
-  doc.fontSize(14).fillColor("#f8fafc").text("Top Categories", { underline: true });
-  doc.moveDown(0.5);
+export function buildAnalysisJson(analysis: ExportReport) {
+  return JSON.stringify({
+    ...analysis,
+    video: analysis.videoSnapshot ?? analysis.video,
+    exportedCommentCount: analysis.comments.length,
+  }, null, 2);
+}
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  (analysis.categories ?? []).slice(0, 10).forEach((category: any) => {
-    doc.fontSize(11).fillColor("#e2e8f0").text(`• ${category.name} (${category.count})`, { continued: true });
-    if (category.summary) {
-      doc.text(` — ${category.summary}`);
-    } else {
-      doc.text("");
-    }
-  });
-
-  doc.end();
-
+export async function buildAnalysisPdf(analysis: ExportReport) {
+  const { default: PDFDocument } = await import("pdfkit");
   return new Promise<Buffer>((resolve, reject) => {
-    stream.on("data", (chunk) => chunks.push(chunk));
-    stream.on("end", () => resolve(Buffer.concat(chunks)));
-    stream.on("error", reject);
+    const doc = new PDFDocument({ size: "A4", margin: 44, info: { Title: analysis.title ?? analysis.video.title } });
+    const chunks: Buffer[] = [];
+    doc.on("data", (chunk: Buffer) => chunks.push(chunk));
+    doc.on("end", () => resolve(Buffer.concat(chunks)));
+    doc.on("error", reject);
+    if (process.env.REPORT_PDF_FONT) doc.font(process.env.REPORT_PDF_FONT);
+    doc.fontSize(13).fillColor("#a02c21").text("CommentIQ / Analysis report");
+    doc.moveDown(0.5).fontSize(24).fillColor("#181716").text(analysis.title ?? analysis.video.title);
+    doc.fontSize(10).fillColor("#514a44").text(analysis.createdAt.toISOString().slice(0, 10));
+    doc.text("Fetched: " + analysis.totalComments + "  |  Exported: " + analysis.comments.length + "  |  Status: " + analysis.status);
+    doc.text("Audience sentiment: " + (analysis.overallSentiment ?? "Unavailable"));
+    if (analysis.summary) doc.moveDown().fontSize(11).text(analysis.summary, { lineGap: 3 });
+    if (analysis.categories.length) {
+      doc.moveDown().fontSize(15).fillColor("#181716").text("Categories");
+      for (const item of analysis.categories) {
+        doc.fontSize(10).text((categoryLabels[item.name as Category] ?? item.name) + "  " + item.count);
+      }
+    }
+    doc.moveDown().fontSize(15).text("Comments");
+    for (const comment of analysis.comments) {
+      const date = comment.publishedAt?.toISOString().slice(0, 10) ?? "Date unavailable";
+      doc.moveDown(0.7).fontSize(10).fillColor("#a02c21").text((comment.author ?? "Unknown author") + "  |  " + date);
+      doc.fontSize(9).fillColor("#514a44").text([category(comment), comment.sentiment ?? "Unclassified sentiment", comment.likeCount + " likes"].join("  |  "));
+      doc.fontSize(10).fillColor("#181716").text(comment.text, { lineGap: 2, paragraphGap: 2 });
+    }
+    doc.end();
   });
-}
-
-function escapeCsv(value: unknown) {
-  const asString = String(value ?? "");
-  if (asString.includes(",") || asString.includes("\n") || asString.includes('"')) {
-    return `"${asString.replace(/"/g, '""')}"`;
-  }
-  return asString;
 }

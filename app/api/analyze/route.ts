@@ -1,464 +1,131 @@
+import { timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { randomUUID } from "crypto";
 import { z } from "zod";
+import { getSessionUser } from "@/lib/auth/session";
+import { readGuest, setGuestCookie, ANONYMOUS_ANALYSIS_LIMIT } from "@/lib/anonymousUsage";
+import { defaultOptions, insightOptions } from "@/lib/analysis-contract";
+import { extractVideoId } from "@/lib/youtube/extractVideoId";
+import { rateAllowed, readJsonBody, requestIp, sameOrigin } from "@/lib/request-policy";
+import { prisma } from "@/lib/prisma";
+import { advanceAnalysis, AnalysisProblem, enqueueAnalysis, guestUsage, jobOwner, jobProgress } from "@/services/analysis-job";
+import { publishedStatuses } from "@/services/report.service";
 
-import { analyzeComments } from "@/app/lib/ai/analyzeComments";
-import { mergeResults } from "@/app/lib/ai/mergeResults";
-import { mergedAnalysisSchema, type AIAnalysis } from "@/app/lib/ai/schema";
-import {
-  ANONYMOUS_ANALYSIS_LIMIT,
-  ANONYMOUS_USAGE_COOKIE,
-  incrementAnonymousUsage,
-  readAnonymousUsage,
-  serializeAnonymousUsage,
-} from "@/app/lib/anonymousUsage";
-import { getSessionUser } from "@/app/lib/auth/session";
-import { isOpenRouterConfigError } from "@/app/lib/openrouter/client";
-import { isOpenRouterRequestError } from "@/app/lib/openrouter/chat";
-import { prisma } from "@/app/lib/prisma";
-import { chunkArray } from "@/app/lib/utils/chunkArray";
-import type { YouTubeComment } from "@/app/lib/youtube/getComments";
-import { ensureVideoRecord, resolveVideoMetadata } from "@/app/services/youtube.service";
+export const maxDuration = 60;
 
-export const dynamic = "force-dynamic";
-
-const analyzeRequestSchema = z.object({
-  url: z.string().url(),
-  maxResults: z.coerce.number().int().min(1).max(1000).default(1000),
-  options: z.array(z.string()).optional(),
+const requestSchema = z.object({
+  url: z.string().trim().min(1).max(2048),
+  maxResults: z.coerce.number().int().min(1).max(1000).default(100),
+  includeReplies: z.boolean().default(false),
+  options: z.array(z.enum(Object.keys(insightOptions) as [string, ...string[]])).max(8).default(defaultOptions),
+  idempotencyKey: z.uuid().optional(),
 });
 
-const completeReportSchema = z.object({
-  id: z.string(),
-  summary: z.string().trim().min(1),
-  categories: z.array(z.unknown()),
-  comments: z.array(z.unknown()),
-}).passthrough();
-
-function analysisFailure(details: string, status = 500) {
-  console.error("[Analyze API] returning analysis failure", {
-    status,
-    details,
-  });
-
-  return NextResponse.json(
-    {
-      success: false,
-      error: "AI analysis failed",
-      details,
-    },
-    { status }
-  );
+function errorResponse(error: unknown) {
+  if (error instanceof AnalysisProblem) return NextResponse.json({
+    success: false, error: error.message, code: error.code,
+  }, { status: error.status });
+  console.error("Analysis request could not be completed", error instanceof Error ? error.name : "Unknown error");
+  return NextResponse.json({ success: false, error: "The analysis service is temporarily unavailable. Try again shortly." }, { status: 503 });
 }
 
-function openRouterFailure(error: unknown) {
-  if (isOpenRouterConfigError(error)) {
-    const body = {
-      success: false,
-      status: error.status,
-      error: error.message,
-      endpoint: error.endpoint,
-      details: error.details,
-    };
-
-    console.error("[Analyze API] returning OpenRouter configuration failure", body);
-
-    return NextResponse.json(body, { status: error.status });
-  }
-
-  if (!isOpenRouterRequestError(error)) {
-    return null;
-  }
-
-  const body = error.toResponseBody();
-
-  console.error("[Analyze API] returning OpenRouter failure", body);
-
-  return NextResponse.json(body, { status: error.status });
+async function identity(req: NextRequest) {
+  const user = await getSessionUser(req);
+  const guest = readGuest(req.cookies);
+  return user ? { userId: user.id } : guest ? { guest } : null;
 }
 
-function validateCompleteReport(report: unknown) {
-  const parsed = completeReportSchema.safeParse(report);
-
-  if (!parsed.success) {
-    const missing = parsed.error.issues
-      .map((issue) => issue.path.join(".") || issue.message)
-      .join(", ");
-
-    return {
-      success: false as const,
-      details: `Incomplete analysis object: ${missing}`,
-    };
-  }
-
-  return {
-    success: true as const,
-    report: parsed.data,
-  };
+function acceptWorker(req: NextRequest) {
+  const secret = process.env.ANALYSIS_WORKER_SECRET;
+  const input = req.headers.get("authorization");
+  if (!secret || !input) return false;
+  const expected = Buffer.from("Bearer " + secret);
+  const actual = Buffer.from(input);
+  return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
-interface AnalysisCategoryResult {
-  name: string;
-  count?: number;
-  summary?: string;
-  sampleComments?: string[];
-}
-
-type Sentiment = "Positive" | "Neutral" | "Negative";
-
-interface AnalyzedComment extends YouTubeComment {
-  sentiment: Sentiment;
-}
-
-function normalizeSentiment(value: unknown): Sentiment {
-  return value === "Positive" || value === "Negative" || value === "Neutral"
-    ? value
-    : "Neutral";
-}
-
-function countCommentSentiments(comments: Array<{ sentiment?: string | null }>) {
-  return comments.reduce(
-    (counts, comment) => {
-      const sentiment = normalizeSentiment(comment.sentiment);
-      const key = sentiment.toLowerCase() as "positive" | "neutral" | "negative";
-
-      counts[key] += 1;
-      return counts;
-    },
-    {
-      positive: 0,
-      neutral: 0,
-      negative: 0,
+export async function GET(req: NextRequest) {
+  try {
+    const owner = await identity(req);
+    const id = req.nextUrl.searchParams.get("jobId");
+    if (id) {
+      if (!owner || !z.uuid().safeParse(id).success) throw new AnalysisProblem("Analysis job not found.", 404);
+      const job = await prisma.analysisJob.findFirst({ where: { id, ...jobOwner(owner) } });
+      if (!job) throw new AnalysisProblem("Analysis job not found.", 404);
+      return NextResponse.json({ success: true, job: jobProgress(job) });
     }
-  );
+    if (owner?.userId) return NextResponse.json({ success: true, remaining: null, reserved: 0, recent: [] });
+    if (owner?.guest?.legacyCount) {
+      await prisma.guestUsage.upsert({
+        where: { id: owner.guest.id }, create: { id: owner.guest.id, completed: owner.guest.legacyCount }, update: {},
+      });
+    }
+    const usage = owner?.guest ? await guestUsage(owner.guest) : { remaining: ANONYMOUS_ANALYSIS_LIMIT, reserved: 0 };
+    const recent = owner?.guest ? await prisma.analysis.findMany({
+      where: { guestId: owner.guest.id, userId: null, status: { in: publishedStatuses } },
+      select: { id: true, title: true }, orderBy: { createdAt: "desc" }, take: 5,
+    }) : [];
+    const response = NextResponse.json({
+      success: true, remaining: usage.remaining, reserved: usage.reserved, recent,
+    });
+    if (!owner || owner.guest?.legacyCount) setGuestCookie(response, owner?.guest?.id);
+    return response;
+  } catch (error) {
+    return errorResponse(error);
+  }
 }
 
 export async function POST(req: NextRequest) {
   try {
-    console.log("[Analyze API] request received");
-    const user = await getSessionUser(req);
-    const parsed = analyzeRequestSchema.safeParse(await req.json());
-
-    if (!parsed.success) {
-      return NextResponse.json(
-        { success: false, error: parsed.error.issues[0]?.message ?? "Invalid request body." },
-        { status: 400 }
-      );
-    }
-
-    const { url, maxResults } = parsed.data;
-    console.log("[Analyze API] request validated", {
-      authenticated: Boolean(user),
-      maxResults,
-    });
-
-    if (!user) {
-      const usage = readAnonymousUsage(req);
-
-      if (usage.count >= ANONYMOUS_ANALYSIS_LIMIT) {
-        return NextResponse.json(
-          {
-            success: false,
-            error: "You have reached your free analysis limit.",
-            code: "ANONYMOUS_LIMIT_REACHED",
-          },
-          { status: 403 }
-        );
-      }
-    }
-
-    console.log("[Analyze API] fetching YouTube video and comments");
-    const { video, comments } = await resolveVideoMetadata(url);
-    console.log("[Analyze API] YouTube fetch complete", {
-      videoId: video.id,
-      title: video.title,
-      fetchedComments: comments.length,
-    });
-
-    if (!comments.length) {
-      return NextResponse.json(
-        { success: false, error: "No Analysis Available", details: "No comments found for this video." },
-        { status: 404 }
-      );
-    }
-
-    const limitedComments = comments.slice(0, Number(maxResults));
-    console.log("[Analyze API] comments selected for analysis", {
-      limitedComments: limitedComments.length,
-    });
-
-    if (user) {
-      const existingAnalysis = await prisma.analysis.findFirst({
-        where: {
-          userId: user.id,
-          video: {
-            youtubeId: video.id,
-          },
-        },
-        orderBy: { createdAt: "desc" },
-      });
-
-      if (existingAnalysis) {
-        const recent = Date.now() - new Date(existingAnalysis.createdAt).getTime();
-        if (recent < 1000 * 60 * 60 * 24) {
-          const cachedAnalysis = await prisma.analysis.findUnique({
-            where: { id: existingAnalysis.id },
-            include: {
-              video: true,
-              categories: true,
-              comments: true,
-            },
-          });
-
-          const cachedValidation = validateCompleteReport(cachedAnalysis);
-
-          if (cachedValidation.success) {
-            console.log("[Analyze API] returning valid cached analysis", {
-              analysisId: existingAnalysis.id,
-            });
-            return NextResponse.json({ success: true, report: cachedValidation.report, cached: true });
-          }
-
-          console.error("[Analyze API] cached analysis is incomplete; creating fresh analysis", {
-            analysisId: existingAnalysis.id,
-            details: cachedValidation.details,
-          });
-        }
-      }
-    }
-
-    const chunks = chunkArray(limitedComments, 80);
-    const chunkResults: AIAnalysis[] = [];
-    const commentSentiments = new Map<number, Sentiment>();
-    console.log("[Analyze API] OpenRouter analysis starting", {
-      chunks: chunks.length,
-    });
-
-    for (const [index, chunk] of chunks.entries()) {
-      console.log("[Analyze API] analyzing chunk", {
-        chunk: index + 1,
-        totalChunks: chunks.length,
-        comments: chunk.length,
-      });
-      const result = await analyzeComments(chunk.map((comment) => comment.text));
-      chunkResults.push(result);
-
-      const chunkStart = index * 80;
-
-      for (const sentimentComment of result.sentimentComments) {
-        const localIndex = sentimentComment.index - 1;
-        const globalIndex = chunkStart + localIndex;
-
-        if (localIndex >= 0 && localIndex < chunk.length && globalIndex < limitedComments.length) {
-          commentSentiments.set(globalIndex, sentimentComment.sentiment);
-        }
-      }
-    }
-
-    console.log("[Analyze API] merging AI results", {
-      chunks: chunkResults.length,
-    });
-    const merged = mergeResults(chunkResults);
-    const mergedValidation = mergedAnalysisSchema.safeParse(merged);
-
-    if (!mergedValidation.success) {
-      console.error("[Analyze API] merged analysis validation failed", mergedValidation.error.issues);
-      return analysisFailure(
-        `Merged analysis is incomplete: ${mergedValidation.error.issues.map((issue) => issue.path.join(".") || issue.message).join(", ")}`
-      );
-    }
-
-    const analyzedComments: AnalyzedComment[] = limitedComments.map((comment, index) => ({
-      ...comment,
-      sentiment: commentSentiments.get(index) ?? "Neutral",
-    }));
-    const displayedSentimentCounts = countCommentSentiments(analyzedComments);
-    const analysisMetadata = {
-      ...mergedValidation.data,
-      statistics: displayedSentimentCounts,
-      sentimentComments: analyzedComments.map((comment, index) => ({
-        index: index + 1,
-        sentiment: comment.sentiment,
-      })),
-    };
-
-    console.log("[Analyze API] merged analysis validated", {
-      categories: mergedValidation.data.categories.length,
-      summaryCharacters: mergedValidation.data.summary.length,
-      displayedSentimentCounts,
-    });
-
-    if (!user) {
-      const updatedUsage = incrementAnonymousUsage(req);
-      const anonymousReport = {
-        id: `temporary-${randomUUID()}`,
-        video,
-        title: video.title,
-        summary: mergedValidation.data.summary,
-        overallSentiment: mergedValidation.data.overallSentiment,
-        totalComments: analyzedComments.length,
-        analyzedChunks: chunkResults.length,
-        aiMetadata: analysisMetadata,
-        keywords: mergedValidation.data.keywords,
-        featureRequests: mergedValidation.data.featureRequests,
-        bugReports: mergedValidation.data.bugReports,
-        questions: mergedValidation.data.questions,
-        complaints: mergedValidation.data.complaints,
-        spam: mergedValidation.data.spam,
-        recommendations: mergedValidation.data.recommendations,
-        categories: mergedValidation.data.categories,
-        comments: analyzedComments.map((comment) => ({
-          id: comment.id,
-          author: comment.author,
-          text: comment.text,
-          likeCount: comment.likeCount,
-          publishedAt: comment.publishedAt,
-          sentiment: comment.sentiment,
-        })),
-      };
-      const anonymousValidation = validateCompleteReport(anonymousReport);
-
-      if (!anonymousValidation.success) {
-        console.error("[Analyze API] anonymous report validation failed", anonymousValidation.details);
-        return analysisFailure(anonymousValidation.details);
-      }
-
-      console.log("[Analyze API] returning anonymous analysis", {
-        comments: anonymousReport.comments.length,
-        categories: anonymousReport.categories.length,
-      });
-
+    if (!sameOrigin(req)) throw new AnalysisProblem("Request origin is not allowed.", 403);
+    const parsed = requestSchema.safeParse(await readJsonBody(req));
+    if (!parsed.success) throw new AnalysisProblem("Enter a valid YouTube video and a comment limit from 1 to 1,000.", 400);
+    const videoId = extractVideoId(parsed.data.url);
+    if (!videoId) throw new AnalysisProblem("Enter a supported YouTube URL or an 11-character video ID.", 400);
+    const key = req.headers.get("idempotency-key") ?? parsed.data.idempotencyKey;
+    if (!key || !z.uuid().safeParse(key).success) throw new AnalysisProblem("A valid idempotency key is required.", 400);
+    const owner = await identity(req);
+    if (!owner) {
       const response = NextResponse.json({
-        success: true,
-        cached: false,
-        anonymous: true,
-        remainingFreeAnalyses: Math.max(0, ANONYMOUS_ANALYSIS_LIMIT - updatedUsage.count),
-        report: anonymousValidation.report,
-      });
-
-      response.cookies.set({
-        name: ANONYMOUS_USAGE_COOKIE,
-        value: serializeAnonymousUsage(updatedUsage),
-        httpOnly: true,
-        sameSite: "lax",
-        secure: process.env.NODE_ENV === "production",
-        path: "/",
-        maxAge: 60 * 60 * 24 * 30,
-      });
-
+        success: false, error: "A guest session has been initialized. Retry the request.", code: "GUEST_SESSION_REQUIRED",
+      }, { status: 428 });
+      setGuestCookie(response);
       return response;
     }
-
-    console.log("[Analyze API] saving analysis to database");
-    const videoRecord = await ensureVideoRecord(video);
-
-    const created = await prisma.$transaction(async (tx) => {
-      const analysisRecord = await tx.analysis.create({
-        data: {
-          userId: user.id,
-          videoId: videoRecord.id,
-          title: video.title,
-          summary: mergedValidation.data.summary,
-          overallSentiment: mergedValidation.data.overallSentiment,
-          totalComments: analyzedComments.length,
-          analyzedChunks: chunkResults.length,
-          aiMetadata: analysisMetadata,
-          keywords: mergedValidation.data.keywords,
-          featureRequests: mergedValidation.data.featureRequests,
-          bugReports: mergedValidation.data.bugReports,
-          questions: mergedValidation.data.questions,
-          complaints: mergedValidation.data.complaints,
-          spam: mergedValidation.data.spam,
-          recommendations: mergedValidation.data.recommendations,
-        },
-      });
-
-      if (mergedValidation.data.categories.length) {
-        await tx.category.createMany({
-          data: mergedValidation.data.categories.map((category: AnalysisCategoryResult) => ({
-            analysisId: analysisRecord.id,
-            name: category.name,
-            count: category.count ?? 0,
-            summary: category.summary,
-            sampleComments: category.sampleComments,
-          })),
-        });
-      }
-
-      if (analyzedComments.length) {
-        await tx.comment.createMany({
-          data: analyzedComments.map((comment) => ({
-            videoId: videoRecord.id,
-            analysisId: analysisRecord.id,
-            author: comment.author ?? "Unknown",
-            text: comment.text,
-            likeCount: comment.likeCount ?? 0,
-            publishedAt: comment.publishedAt ? new Date(comment.publishedAt) : null,
-            sentiment: comment.sentiment,
-          })),
-        });
-      }
-
-      await tx.history.create({
-        data: {
-          userId: user.id,
-          analysisId: analysisRecord.id,
-          videoId: videoRecord.id,
-          action: "created",
-        },
-      });
-
-      return analysisRecord;
-    });
-    console.log("[Analyze API] database save complete", {
-      analysisId: created.id,
-    });
-
-    const analysis = await prisma.analysis.findUnique({
-      where: { id: created.id },
-      include: {
-        video: true,
-        categories: true,
-        comments: true,
-      },
-    });
-
-    const analysisValidation = validateCompleteReport(analysis);
-
-    if (!analysisValidation.success) {
-      console.error("[Analyze API] saved analysis validation failed", analysisValidation.details);
-      return analysisFailure(analysisValidation.details);
+    const current = await prisma.analysisJob.findFirst({ where: { id: key, ...jobOwner(owner) }, select: { id: true } });
+    if (!current) {
+      const ip = requestIp(req);
+      const rateChecks = await Promise.all([
+        rateAllowed("analysis-owner", owner.userId ?? owner.guest.id, owner.userId ? 30 : 15, 3600),
+        ip ? rateAllowed("analysis-ip", ip, 60, 3600) : true,
+      ]);
+      if (rateChecks.includes(false)) throw new AnalysisProblem("Too many new analyses. Try again in an hour.", 429, "RATE_LIMITED");
     }
-
-    console.log("[Analyze API] returning saved analysis", {
-      analysisId: created.id,
+    const job = await enqueueAnalysis(owner, {
+      key, videoId, maxResults: parsed.data.maxResults, includeReplies: parsed.data.includeReplies,
+      options: [...new Set(parsed.data.options)].sort(),
     });
+    return NextResponse.json({ success: true, job: jobProgress(job) }, { status: job.finishedAt ? 200 : 202 });
+  } catch (error) {
+    return errorResponse(error);
+  }
+}
 
-    return NextResponse.json({ success: true, report: analysisValidation.report, cached: false });
-  } catch (error: unknown) {
-    const openRouterResponse = openRouterFailure(error);
-
-    if (openRouterResponse) {
-      return openRouterResponse;
+export async function PATCH(req: NextRequest) {
+  try {
+    if (acceptWorker(req)) {
+      const job = await advanceAnalysis();
+      return NextResponse.json({ success: true, worked: Boolean(job) });
     }
-
-    const message = error instanceof Error ? error.message : "Internal server error";
-    console.error("[Analyze API] failed", error);
-
-    if (
-      message.includes("OpenRouter") ||
-      message.includes("AI returned") ||
-      message.includes("AI analysis validation") ||
-      message.includes("AI timeout") ||
-      message.includes("fallback model")
-    ) {
-      const status = message.includes("timeout") ? 504 : 502;
-      return analysisFailure(message, status);
-    }
-
-    return NextResponse.json(
-      { success: false, error: "Analysis failed", details: message },
-      { status: 500 }
-    );
+    if (!sameOrigin(req)) throw new AnalysisProblem("Request origin is not allowed.", 403);
+    const id = req.nextUrl.searchParams.get("jobId");
+    const owner = await identity(req);
+    if (!owner || !z.uuid().safeParse(id).success || !id) throw new AnalysisProblem("Analysis job not found.", 404);
+    const job = await prisma.analysisJob.findFirst({ where: { id, ...jobOwner(owner) } });
+    if (!job) throw new AnalysisProblem("Analysis job not found.", 404);
+    const updated = job.finishedAt ? job : await advanceAnalysis(id, owner);
+    if (!updated) throw new AnalysisProblem("Analysis job not found.", 404);
+    return NextResponse.json({ success: true, job: jobProgress(updated) });
+  } catch (error) {
+    return errorResponse(error);
   }
 }

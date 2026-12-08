@@ -1,4 +1,3 @@
-
 generator client {
   provider = "prisma-client-js"
 }
@@ -14,13 +13,14 @@ model User {
   email    String  @unique
   password String?
 
-  image      String?
-  provider   String?
-  isVerified Boolean @default(false)
+  image         String?
+  provider      String?
+  isVerified    Boolean  @default(false)
+  termsAccepted Boolean?
 
-  createdAt     DateTime  @default(now())
-  updatedAt     DateTime  @updatedAt
-  emailVerified Boolean   @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  emailVerified Boolean  @default(false)
 
   sessions      Session[]
   accounts      Account[]
@@ -81,106 +81,128 @@ model Verification {
 }
 
 model Video {
-  id            String     @id @default(auto()) @map("_id") @db.ObjectId
-  youtubeId     String     @unique
-  title         String
-  description   String?
-  channelTitle  String?
-  thumbnail     String?
-  publishedAt   DateTime?
-  duration      String?
-  views         Int        @default(0)
-  likes         Int        @default(0)
-  comments      Int        @default(0)
-  createdAt     DateTime   @default(now())
-  updatedAt     DateTime   @updatedAt
-  analyses      Analysis[]
-  commentsData  Comment[]
-  histories     History[]
+  id           String     @id @default(auto()) @map("_id") @db.ObjectId
+  youtubeId    String     @unique
+  title        String
+  description  String?
+  channelTitle String?
+  channelId    String?
+  thumbnail    String?
+  publishedAt  DateTime?
+  duration     String?
+  views        Int        @default(0)
+  likes        Int        @default(0)
+  comments     Int        @default(0)
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+  analyses     Analysis[]
+  commentsData Comment[]
+  histories    History[]
 
   @@map("video")
 }
 
 model Comment {
-  id              String    @id @default(auto()) @map("_id") @db.ObjectId
-  videoId         String    @db.ObjectId
-  video           Video     @relation(fields: [videoId], references: [id], onDelete: Cascade)
-  analysisId      String?   @db.ObjectId
-  analysis        Analysis? @relation(fields: [analysisId], references: [id], onDelete: SetNull)
-  author          String?
-  text            String
-  sentiment       String?
-  category        String?
-  language        String?
-  likeCount       Int       @default(0)
-  publishedAt     DateTime?
-  createdAt       DateTime  @default(now())
-  updatedAt       DateTime  @updatedAt
+  id                   String    @id @default(auto()) @map("_id") @db.ObjectId
+  videoId              String    @db.ObjectId
+  video                Video     @relation(fields: [videoId], references: [id], onDelete: Cascade)
+  analysisId           String?   @db.ObjectId
+  analysis             Analysis? @relation(fields: [analysisId], references: [id], onDelete: SetNull)
+  author               String?
+  youtubeId            String?
+  authorImage          String?
+  authorChannelId      String?
+  parentId             String?
+  replyCount           Int?
+  sourceUpdatedAt      DateTime?
+  position             Int?
+  tags                 Json?
+  classificationStatus String?
+  text                 String
+  sentiment            String?
+  category             String?
+  language             String?
+  likeCount            Int       @default(0)
+  publishedAt          DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+
+  bookmarks CommentBookmark[]
 
   @@index([videoId])
   @@index([analysisId])
+  @@index([analysisId, position])
+  @@index([analysisId, category, sentiment])
   @@map("comment")
 }
 
 model Analysis {
-  id                String        @id @default(auto()) @map("_id") @db.ObjectId
-  userId            String        @db.ObjectId
-  user              User          @relation(fields: [userId], references: [id], onDelete: Cascade)
-  videoId           String        @db.ObjectId
-  video             Video         @relation(fields: [videoId], references: [id], onDelete: Cascade)
-  title             String?
-  summary           String?
-  overallSentiment  String?
-  totalComments     Int           @default(0)
-  analyzedChunks    Int           @default(0)
-  status            String        @default("completed")
-  isBookmarked      Boolean       @default(false)
-  aiMetadata        Json?
-  keywords          Json?
-  featureRequests   Json?
-  bugReports        Json?
-  questions         Json?
-  complaints        Json?
-  spam              Json?
-  recommendations   Json?
-  createdAt         DateTime      @default(now())
-  updatedAt         DateTime      @updatedAt
-  comments          Comment[]
-  categories        Category[]
-  histories         History[]
-  savedReports      SavedReport[]
-  notifications     Notification[]
+  id               String            @id @default(auto()) @map("_id") @db.ObjectId
+  userId           String?           @db.ObjectId
+  user             User?             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  guestId          String?
+  classifiedCount  Int?
+  requestedLimit   Int?
+  requestOptions   Json?
+  videoSnapshot    Json?
+  videoId          String            @db.ObjectId
+  video            Video             @relation(fields: [videoId], references: [id], onDelete: Cascade)
+  title            String?
+  summary          String?
+  overallSentiment String?
+  totalComments    Int               @default(0)
+  analyzedChunks   Int               @default(0)
+  status           String            @default("completed")
+  isBookmarked     Boolean           @default(false)
+  aiMetadata       Json?
+  keywords         Json?
+  featureRequests  Json?
+  bugReports       Json?
+  questions        Json?
+  complaints       Json?
+  spam             Json?
+  recommendations  Json?
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+  comments         Comment[]
+  categories       Category[]
+  histories        History[]
+  savedReports     SavedReport[]
+  notifications    Notification[]
+  commentBookmarks CommentBookmark[]
 
   @@index([userId])
+  @@index([userId, status, createdAt])
+  @@index([guestId, status, createdAt])
   @@index([videoId])
   @@map("analysis")
 }
 
 model Category {
-  id          String    @id @default(auto()) @map("_id") @db.ObjectId
-  analysisId  String    @db.ObjectId
-  analysis    Analysis  @relation(fields: [analysisId], references: [id], onDelete: Cascade)
-  name        String
-  count       Int       @default(0)
-  summary     String?
+  id             String   @id @default(auto()) @map("_id") @db.ObjectId
+  analysisId     String   @db.ObjectId
+  analysis       Analysis @relation(fields: [analysisId], references: [id], onDelete: Cascade)
+  name           String
+  count          Int      @default(0)
+  summary        String?
   sampleComments Json?
-  createdAt   DateTime  @default(now())
-  updatedAt   DateTime  @updatedAt
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
 
   @@index([analysisId])
   @@map("category")
 }
 
 model History {
-  id          String    @id @default(auto()) @map("_id") @db.ObjectId
-  userId      String    @db.ObjectId
-  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  analysisId  String    @db.ObjectId
-  analysis    Analysis  @relation(fields: [analysisId], references: [id], onDelete: Cascade)
-  videoId     String?   @db.ObjectId
-  video       Video?    @relation(fields: [videoId], references: [id], onDelete: SetNull)
-  action      String    @default("created")
-  createdAt   DateTime  @default(now())
+  id         String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId     String   @db.ObjectId
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  analysisId String   @db.ObjectId
+  analysis   Analysis @relation(fields: [analysisId], references: [id], onDelete: Cascade)
+  videoId    String?  @db.ObjectId
+  video      Video?   @relation(fields: [videoId], references: [id], onDelete: SetNull)
+  action     String   @default("created")
+  createdAt  DateTime @default(now())
 
   @@index([userId])
   @@index([analysisId])
@@ -188,13 +210,13 @@ model History {
 }
 
 model SavedReport {
-  id          String    @id @default(auto()) @map("_id") @db.ObjectId
-  userId      String    @db.ObjectId
-  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  analysisId  String    @db.ObjectId
-  analysis    Analysis  @relation(fields: [analysisId], references: [id], onDelete: Cascade)
-  name        String?
-  createdAt   DateTime  @default(now())
+  id         String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId     String   @db.ObjectId
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  analysisId String   @db.ObjectId
+  analysis   Analysis @relation(fields: [analysisId], references: [id], onDelete: Cascade)
+  name       String?
+  createdAt  DateTime @default(now())
 
   @@index([userId])
   @@index([analysisId])
@@ -202,32 +224,103 @@ model SavedReport {
 }
 
 model Settings {
-  id                  String   @id @default(auto()) @map("_id") @db.ObjectId
-  userId              String   @unique @db.ObjectId
-  user                User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  theme               String   @default("dark")
-  notifications       Boolean  @default(true)
-  emailNotifications  Boolean  @default(true)
-  aiPreferences       Json?
-  exportPreferences   Json?
-  createdAt           DateTime @default(now())
-  updatedAt           DateTime @updatedAt
+  id                 String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId             String   @unique @db.ObjectId
+  user               User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  theme              String   @default("system")
+  notifications      Boolean  @default(true)
+  emailNotifications Boolean  @default(true)
+  aiPreferences      Json?
+  exportPreferences  Json?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
 
   @@map("settings")
 }
 
 model Notification {
-  id          String    @id @default(auto()) @map("_id") @db.ObjectId
-  userId      String    @db.ObjectId
-  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  analysisId  String?   @db.ObjectId
-  analysis    Analysis? @relation(fields: [analysisId], references: [id], onDelete: SetNull)
-  title       String
-  message     String
-  isRead      Boolean   @default(false)
-  createdAt   DateTime  @default(now())
+  id         String    @id @default(auto()) @map("_id") @db.ObjectId
+  userId     String    @db.ObjectId
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  analysisId String?   @db.ObjectId
+  analysis   Analysis? @relation(fields: [analysisId], references: [id], onDelete: SetNull)
+  title      String
+  message    String
+  isRead     Boolean   @default(false)
+  createdAt  DateTime  @default(now())
 
   @@index([userId])
   @@index([analysisId])
   @@map("notification")
+}
+
+model GuestUsage {
+  id           String   @id @map("_id")
+  completed    Int      @default(0)
+  reserved     Int      @default(0)
+  claimVersion Int      @default(0)
+  createdAt    DateTime @default(now())
+
+  @@map("guest_usage")
+}
+
+model AnalysisJob {
+  id              String    @id @map("_id")
+  userId          String?   @db.ObjectId
+  guestId         String?
+  videoId         String
+  maxResults      Int
+  options         String[]
+  includeReplies  Boolean
+  stage           String
+  analysisId      String?   @db.ObjectId
+  pageToken       String?
+  seenTokens      String[]
+  replyParents    String[]
+  replyToken      String?
+  collectionIssue String?
+  summaryAttempt  Int       @default(0)
+  batchOffset     Int       @default(0)
+  fetched         Int       @default(0)
+  processed       Int       @default(0)
+  classified      Int       @default(0)
+  batch           Int       @default(0)
+  batches         Int[]
+  attempt         Int       @default(0)
+  providerIssue   String?
+  error           String?
+  lease           String?
+  nextRunAt       DateTime  @default(now())
+  expiresAt       DateTime
+  finishedAt      DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([finishedAt, nextRunAt])
+  @@index([guestId, finishedAt])
+  @@index([userId, finishedAt])
+  @@map("analysis_job")
+}
+
+model RequestLimit {
+  id        String   @id @map("_id")
+  count     Int
+  expiresAt DateTime
+
+  @@index([expiresAt])
+  @@map("request_limit")
+}
+
+model CommentBookmark {
+  id         String   @id @map("_id")
+  userId     String   @db.ObjectId
+  analysisId String   @db.ObjectId
+  commentId  String   @db.ObjectId
+  comment    Comment  @relation(fields: [commentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  analysis   Analysis @relation(fields: [analysisId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  createdAt  DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([analysisId])
+  @@map("comment_bookmark")
 }

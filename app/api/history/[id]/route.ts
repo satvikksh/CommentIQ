@@ -1,53 +1,59 @@
 import { NextRequest, NextResponse } from "next/server";
-
 import { getSessionUser } from "@/lib/auth/session";
+import { reportOwner } from "@/lib/auth/report-owner";
 import { prisma } from "@/lib/prisma";
+import { commentPaging, filterComments, getOwnedReport, publicCommentFields } from "@/services/report.service";
+import { objectIdPattern, retryDatabase, sameOrigin } from "@/lib/request-policy";
 
-interface HistoryRouteContext {
-  params: Promise<{ id: string }>;
+interface Context { params: Promise<{ id: string }> }
+
+export async function GET(req: NextRequest, { params }: Context) {
+  const { id } = await params;
+  const owner = await reportOwner(req);
+  const report = await getOwnedReport(id, owner);
+  if (!report) return NextResponse.json({ success: false, error: "Analysis not found." }, { status: 404 });
+  const query = commentPaging.safeParse(Object.fromEntries(req.nextUrl.searchParams));
+  if (!query.success) return NextResponse.json({ success: false, error: "Invalid comment filters." }, { status: 400 });
+  const { page, limit } = query.data;
+  const filter = filterComments(id, query.data);
+  const [comments, total] = await Promise.all([
+    prisma.comment.findMany({ ...filter, select: publicCommentFields, skip: (page - 1) * limit, take: limit }),
+    prisma.comment.count({ where: filter.where }),
+  ]);
+  const bookmarks = owner.userId && comments.length ? await prisma.commentBookmark.findMany({
+    where: { userId: owner.userId, analysisId: id, commentId: { in: comments.map(({ id }) => id) } },
+    select: { commentId: true },
+  }) : [];
+  const saved = new Set(bookmarks.map(({ commentId }) => commentId));
+  const { title, summary, overallSentiment, video, categories, createdAt, totalComments, classifiedCount, aiMetadata, status, isBookmarked } = report;
+  return NextResponse.json({
+    success: true,
+    data: {
+      id, title, summary, overallSentiment, video: report.videoSnapshot ?? video, categories, createdAt,
+      totalComments, classifiedCount, aiMetadata, status, isBookmarked,
+      comments: comments.map((comment) => ({ ...comment, bookmarked: saved.has(comment.id) })),
+    },
+    meta: { page, limit, total },
+  });
 }
 
-export async function GET(req: NextRequest, context: HistoryRouteContext) {
+export async function DELETE(req: NextRequest, { params }: Context) {
+  if (!sameOrigin(req)) return NextResponse.json({ success: false, error: "Request origin is not allowed." }, { status: 403 });
   const user = await getSessionUser(req);
-  const { id } = await context.params;
-
-  if (!user) {
-    return NextResponse.json({ success: false, error: "Unauthorized" }, { status: 401 });
-  }
-
-  const analysis = await prisma.analysis.findFirst({
-    where: {
-      id,
-      userId: user.id,
-    },
-    include: {
-      video: true,
-      comments: true,
-      categories: true,
-    },
-  });
-
-  if (!analysis) {
-    return NextResponse.json({ success: false, error: "Analysis not found" }, { status: 404 });
-  }
-
-  return NextResponse.json({ success: true, data: analysis });
-}
-
-export async function DELETE(req: NextRequest, context: HistoryRouteContext) {
-  const user = await getSessionUser(req);
-  const { id } = await context.params;
-
-  if (!user) {
-    return NextResponse.json({ success: false, error: "Unauthorized" }, { status: 401 });
-  }
-
-  await prisma.analysis.deleteMany({
-    where: {
-      id,
-      userId: user.id,
-    },
-  });
-
-  return NextResponse.json({ success: true });
+  const { id } = await params;
+  if (!user) return NextResponse.json({ success: false, error: "Sign in to continue." }, { status: 401 });
+  if (!objectIdPattern.test(id)) return NextResponse.json({ success: false, error: "Analysis not found." }, { status: 404 });
+  const removed = await retryDatabase(() => prisma.$transaction(async (tx) => {
+    const report = await tx.analysis.updateMany({
+      where: { id, userId: user.id, status: { in: ["completed", "incomplete", "failed"] } },
+      data: { updatedAt: new Date() },
+    });
+    if (!report.count) return false;
+    await tx.commentBookmark.deleteMany({ where: { analysisId: id } });
+    await tx.comment.deleteMany({ where: { analysisId: id } });
+    await tx.analysisJob.deleteMany({ where: { analysisId: id, userId: user.id } });
+    await tx.analysis.delete({ where: { id } });
+    return true;
+  }));
+  return NextResponse.json({ success: removed }, { status: removed ? 200 : 404 });
 }

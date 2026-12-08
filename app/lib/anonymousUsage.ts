@@ -1,77 +1,62 @@
-import { createHmac, timingSafeEqual } from "crypto";
-import type { NextRequest } from "next/server";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import type { NextRequest, NextResponse } from "next/server";
+import { prisma } from "./prisma";
+import { retryDatabase } from "./request-policy";
 
-export const ANONYMOUS_USAGE_COOKIE = "commentiq_anon_usage";
 export const ANONYMOUS_ANALYSIS_LIMIT = 5;
+const guestCookie = "commentiq_guest";
 
-interface AnonymousUsage {
-  count: number;
-  updatedAt: string;
-}
-
-function getSecret() {
+function signature(value: string) {
   const secret = process.env.BETTER_AUTH_SECRET;
-
-  if (!secret) {
-    throw new Error("BETTER_AUTH_SECRET is not configured");
-  }
-
-  return secret;
+  if (!secret) throw new Error("Guest cookie signing is unavailable.");
+  return createHmac("sha256", secret).update(value).digest("base64url");
 }
 
-function sign(payload: string) {
-  return createHmac("sha256", getSecret()).update(payload).digest("base64url");
+function readSigned(raw?: string) {
+  if (!raw || raw.length > 1024) return null;
+  const [value, mac, extra] = raw.split(".");
+  if (!value || !mac || extra !== undefined) return null;
+  const expected = Buffer.from(signature(value));
+  const received = Buffer.from(mac);
+  return expected.length === received.length && timingSafeEqual(expected, received) ? value : null;
 }
 
-export function serializeAnonymousUsage(usage: AnonymousUsage) {
-  const payload = Buffer.from(JSON.stringify(usage)).toString("base64url");
-  return `${payload}.${sign(payload)}`;
-}
-
-export function readAnonymousUsage(req: NextRequest): AnonymousUsage {
-  const raw = req.cookies.get(ANONYMOUS_USAGE_COOKIE)?.value;
-
-  if (!raw) {
-    return { count: 0, updatedAt: new Date().toISOString() };
-  }
-
-  const [payload, signature] = raw.split(".");
-
-  if (!payload || !signature) {
-    return { count: 0, updatedAt: new Date().toISOString() };
-  }
-
-  const expected = sign(payload);
-  const signatureBuffer = Buffer.from(signature);
-  const expectedBuffer = Buffer.from(expected);
-
-  if (
-    signatureBuffer.length !== expectedBuffer.length ||
-    !timingSafeEqual(signatureBuffer, expectedBuffer)
-  ) {
-    return { count: 0, updatedAt: new Date().toISOString() };
-  }
-
+export function readGuest(cookies: Pick<NextRequest["cookies"], "get">) {
+  const id = readSigned(cookies.get(guestCookie)?.value);
+  if (id && /^[A-Za-z0-9_-]{24,60}$/.test(id)) return { id, legacyCount: 0 };
+  const legacy = readSigned(cookies.get("commentiq_anon_usage")?.value);
+  if (!legacy) return null;
   try {
-    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
-
-    return {
-      count: Math.max(0, Number(parsed.count) || 0),
-      updatedAt:
-        typeof parsed.updatedAt === "string"
-          ? parsed.updatedAt
-          : new Date().toISOString(),
-    };
+    const count = Number(JSON.parse(Buffer.from(legacy, "base64url").toString("utf8")).count);
+    return { id: signature("legacy:" + legacy), legacyCount: Number.isSafeInteger(count) ? Math.max(0, Math.min(5, count)) : 0 };
   } catch {
-    return { count: 0, updatedAt: new Date().toISOString() };
+    return null;
   }
 }
 
-export function incrementAnonymousUsage(req: NextRequest) {
-  const current = readAnonymousUsage(req);
+export function setGuestCookie(response: NextResponse, id = randomUUID().toString()) {
+  response.cookies.set(guestCookie, id + "." + signature(id), {
+    httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production",
+    maxAge: 365 * 24 * 60 * 60, path: "/",
+  });
+  response.cookies.set("commentiq_anon_usage", "", { maxAge: 0, path: "/" });
+}
 
-  return {
-    count: current.count + 1,
-    updatedAt: new Date().toISOString(),
-  };
+export async function claimGuest(guestId: string, userId: string) {
+  await retryDatabase(() => prisma.$transaction(async (tx) => {
+    const claimed = await tx.guestUsage.updateMany({
+      where: { id: guestId },
+      data: { claimVersion: { increment: 1 } },
+    });
+    if (!claimed.count) return;
+    await tx.analysisJob.updateMany({ where: { guestId, userId: null }, data: { userId } });
+    const reports = await tx.analysis.findMany({
+      where: { guestId, userId: null, status: { in: ["completed", "incomplete"] } },
+      select: { id: true, videoId: true, createdAt: true },
+    });
+    await tx.analysis.updateMany({ where: { guestId, userId: null }, data: { userId, guestId: null } });
+    if (reports.length) await tx.history.createMany({
+      data: reports.map((report) => ({ userId, analysisId: report.id, videoId: report.videoId, createdAt: report.createdAt })),
+    });
+  }));
 }

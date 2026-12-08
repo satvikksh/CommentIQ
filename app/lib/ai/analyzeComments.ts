@@ -1,76 +1,60 @@
-import { chatWithAI, getUsableFallbackModels, isOpenRouterRequestError } from "../openrouter/chat";
-import { getOpenRouterConfig } from "../openrouter/client";
-import { buildCommentAnalysisPrompt } from "./prompt";
-import { aiAnalysisSchema } from "./schema";
+import { z } from "zod";
+import { chatWithAI } from "../openrouter/chat";
+import { classificationInstructions, summaryInstructions } from "./prompt";
+import { classificationEnvelope, classificationSchema, summarySchema, type Classification } from "./schema";
 
-function formatIssues(error: { issues: Array<{ path: PropertyKey[]; message: string }> }) {
-  return error.issues.map((issue) => issue.path.join(".") || issue.message).join(", ");
+function formatSchema(schema: z.ZodType) {
+  const { $schema, ...format } = z.toJSONSchema(schema);
+  void $schema;
+  return format;
+}
+const classificationFormat = formatSchema(classificationEnvelope);
+const summaryFormat = formatSchema(summarySchema);
+
+export function planCommentBatches(lengths: number[], context: number) {
+  const budget = Math.max(1200, Math.min(18_000, context - 8000));
+  const batches: number[] = [];
+  let runningBytes = 0;
+  let currentSize = 0;
+  for (const length of lengths) {
+    if (currentSize && (currentSize >= 30 || runningBytes + length > budget)) {
+      batches.push(currentSize);
+      currentSize = 0;
+      runningBytes = 0;
+    }
+    runningBytes += length;
+    currentSize += 1;
+  }
+  if (currentSize) batches.push(currentSize);
+  return batches;
 }
 
-async function getValidatedAnalysis(prompt: string, useFallbackModel = false, retryReason?: string) {
-  const rawContent = await chatWithAI(prompt, { useFallbackModel, retryReason });
-
-  console.log("[AI] raw content", rawContent);
-
-  let parsed: unknown;
-
-  try {
-    parsed = JSON.parse(rawContent);
-  } catch (error) {
-    console.error("[AI] JSON parsing failed", {
-      error: error instanceof Error ? error.message : error,
-      rawContent,
-    });
-
-    throw new Error("AI returned invalid JSON");
+export function validateClassifications(raw: unknown, ids: string[]) {
+  const rows = z.object({ classifications: z.array(z.unknown()) }).safeParse(raw);
+  const allowed = new Set(ids);
+  const found = new Map<string, Classification>();
+  const seen = new Set<string>();
+  if (!rows.success) return found;
+  for (const row of rows.data.classifications) {
+    const parsed = classificationSchema.safeParse(row);
+    if (!parsed.success || !allowed.has(parsed.data.id)) continue;
+    const { id } = parsed.data;
+    if (seen.has(id)) found.delete(id);
+    else found.set(id, parsed.data);
+    seen.add(id);
   }
-
-  console.log("[AI] parsed JSON", parsed);
-
-  const validation = aiAnalysisSchema.safeParse(parsed);
-
-  if (!validation.success) {
-    console.error("[AI] Zod validation failed", {
-      issues: validation.error.issues,
-      rawContent,
-      parsed,
-    });
-    throw new Error(`AI analysis validation failed: ${formatIssues(validation.error)}`);
-  }
-
-  return validation.data;
+  return found;
 }
 
-export async function analyzeComments(comments: string[]) {
-  const prompt = buildCommentAnalysisPrompt(comments);
+export async function analyzeComments(comments: { id: string; text: string }[], attempt: number, language: boolean) {
+  const raw = await chatWithAI({
+    instructions: classificationInstructions, data: { comments, language }, schema: classificationFormat,
+    attempt, outputTokens: Math.max(1800, comments.length * 190),
+  });
+  return validateClassifications(raw, comments.map(({ id }) => id));
+}
 
-  try {
-    return await getValidatedAnalysis(prompt);
-  } catch (error) {
-    if (isOpenRouterRequestError(error)) {
-      throw error;
-    }
-
-    const retryReason = error instanceof Error ? error.message : "AI analysis failed";
-    const { model, fallbackModels } = getOpenRouterConfig();
-    const usableFallbackModels = getUsableFallbackModels(model, fallbackModels);
-
-    if (!usableFallbackModels.length) {
-      console.warn("[AI] primary model produced unusable JSON; no fallback model configured", {
-        retryReason,
-        primaryModel: model,
-        configuredFallbackModels: fallbackModels,
-      });
-
-      throw error;
-    }
-
-    console.warn("[AI] primary model produced unusable JSON; retrying fallback once", {
-      retryReason,
-      primaryModel: model,
-      fallbackModels: usableFallbackModels,
-    });
-
-    return getValidatedAnalysis(prompt, true, retryReason);
-  }
+export async function summarizeComments(data: unknown, attempt: number) {
+  const raw = await chatWithAI({ instructions: summaryInstructions, data, schema: summaryFormat, attempt, outputTokens: 3400 });
+  return summarySchema.parse(raw);
 }

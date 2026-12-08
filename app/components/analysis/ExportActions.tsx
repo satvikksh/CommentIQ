@@ -1,138 +1,76 @@
 "use client";
 
-import {
-  Download,
-  FileText,
-  FileSpreadsheet,
-  Braces,
-  Copy,
-  Sparkles,
-} from "lucide-react";
+import { useState } from "react";
+import Link from "next/link";
+import { Bookmark, Clipboard, FileDown } from "lucide-react";
 
-import { Button } from "@/components/ui/button";
+export default function ExportActions({ analysisId, summary, signedIn, initialSaved, filters, preferredFormat = "csv" }: {
+  analysisId: string; summary: string | null; signedIn: boolean; initialSaved: boolean; filters: string; preferredFormat?: string;
+}) {
+  const [saved, setSaved] = useState(initialSaved);
+  const [reportUrl, setReportUrl] = useState("");
+  const [format, setFormat] = useState(preferredFormat);
+  const [scope, setScope] = useState("filtered");
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState("");
+  const callback = encodeURIComponent("/results?analysisId=" + analysisId);
 
-interface ExportActionsProps {
-  analysisId: string;
-  summary?: string | null;
-}
-
-export default function ExportActions({ analysisId, summary }: ExportActionsProps) {
-  async function copySummary() {
-    if (summary) {
-      await navigator.clipboard.writeText(summary);
-    }
+  async function save(mode: "bookmark" | "report") {
+    setBusy(mode);
+    setMessage("");
+    try {
+      const response = await fetch(mode === "bookmark" ? "/api/bookmark" : "/api/report/share", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(mode === "bookmark" ? { analysisId, bookmarked: !saved } : { analysisId }),
+      });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error);
+      if (mode === "bookmark") setSaved(payload.data.bookmarked);
+      else setReportUrl(payload.data.shareUrl);
+      setMessage(mode === "report" ? "Report saved." : payload.data.bookmarked ? "Analysis bookmarked." : "Analysis bookmark removed.");
+    } catch (error) { setMessage(error instanceof Error ? error.message : "Could not save this report."); }
+    finally { setBusy(""); }
   }
 
-  const exportOptions = [
-    {
-      title: "Export PDF",
-      description: "Professional AI report with charts and insights.",
-      icon: FileText,
-      href: `/api/export/pdf?analysisId=${analysisId}`,
-    },
-    {
-      title: "Export CSV",
-      description: "Download categorized comments as CSV.",
-      icon: FileSpreadsheet,
-      href: `/api/export/csv?analysisId=${analysisId}`,
-    },
-    {
-      title: "Export JSON",
-      description: "Developer-friendly structured data.",
-      icon: Braces,
-      href: `/api/export/json?analysisId=${analysisId}`,
-    },
-  ];
+  async function copy(value: string) {
+    try { await navigator.clipboard.writeText(value); setMessage("Copied to clipboard."); }
+    catch { setMessage("Could not access the clipboard."); }
+  }
 
-  return (
-    <section className="rounded-3xl border border-white/10 bg-white/5 p-8 backdrop-blur-xl">
-      <div className="mb-8">
-        <div className="mb-3 inline-flex items-center gap-2 rounded-full bg-red-500/10 px-4 py-2 text-red-400">
-          <Sparkles className="h-4 w-4" />
-          Report Center
-        </div>
+  async function download() {
+    setBusy("export");
+    setMessage("");
+    try {
+      const params = new URLSearchParams(scope === "filtered" ? filters : "");
+      params.set("analysisId", analysisId);
+      const response = await fetch("/api/export/" + format + "?" + params.toString());
+      if (!response.ok) throw new Error((await response.json()).error ?? "Export failed.");
+      const href = URL.createObjectURL(await response.blob());
+      const anchor = document.createElement("a");
+      anchor.href = href;
+      anchor.download = "commentiq-" + analysisId + "." + format;
+      anchor.click();
+      setTimeout(() => URL.revokeObjectURL(href), 1000);
+      setMessage("Export ready.");
+    } catch (error) { setMessage(error instanceof Error ? error.message : "Export failed."); }
+    finally { setBusy(""); }
+  }
 
-        <h2 className="text-3xl font-bold text-white">
-          Export & Share
-        </h2>
-
-        <p className="mt-2 text-zinc-400">
-          Save, export, or share your AI analysis in multiple formats.
-        </p>
-      </div>
-
-      <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-4">
-        {exportOptions.map((item) => {
-          const Icon = item.icon;
-
-          return (
-            <Button
-              key={item.title}
-              asChild
-              variant="outline"
-              className="h-auto flex-col items-start gap-4 rounded-2xl border-white/10 bg-zinc-900/60 p-6 text-left hover:border-red-500/40 hover:bg-zinc-900"
-            >
-              <a href={item.href}>
-                <div className="rounded-xl bg-red-500/10 p-3">
-                  <Icon className="h-6 w-6 text-red-400" />
-                </div>
-
-                <div>
-                  <h3 className="font-semibold text-white">
-                    {item.title}
-                  </h3>
-
-                  <p className="mt-2 text-sm leading-6 text-zinc-400">
-                    {item.description}
-                  </p>
-                </div>
-              </a>
-            </Button>
-          );
-        })}
-
-        <Button
-          variant="outline"
-          onClick={copySummary}
-          disabled={!summary}
-          className="h-auto flex-col items-start gap-4 rounded-2xl border-white/10 bg-zinc-900/60 p-6 text-left hover:border-red-500/40 hover:bg-zinc-900"
-        >
-          <div className="rounded-xl bg-red-500/10 p-3">
-            <Copy className="h-6 w-6 text-red-400" />
-          </div>
-
-          <div>
-            <h3 className="font-semibold text-white">
-              Copy Summary
-            </h3>
-
-            <p className="mt-2 text-sm leading-6 text-zinc-400">
-              Copy the AI-generated summary to clipboard.
-            </p>
-          </div>
-        </Button>
-      </div>
-
-      <div className="mt-8 rounded-2xl border border-green-500/20 bg-green-500/10 p-5">
-        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-          <div>
-            <h3 className="font-semibold text-white">
-              Analysis Complete
-            </h3>
-
-            <p className="mt-2 text-zinc-300">
-              Your AI report has been generated successfully and is ready to export.
-            </p>
-          </div>
-
-          <Button asChild className="bg-red-600 hover:bg-red-700">
-            <a href={`/api/export/pdf?analysisId=${analysisId}`}>
-              <Download className="mr-2 h-4 w-4" />
-              Download Report
-            </a>
-          </Button>
-        </div>
-      </div>
-    </section>
-  );
+  return <section className="panel stack">
+    <h2>Export & save</h2>
+    <div className="flex flex-wrap items-end gap-2">
+      <label className="field">Format<select value={format} onChange={(event) => setFormat(event.target.value)}><option value="csv">CSV</option><option value="json">JSON</option><option value="pdf">PDF</option></select></label>
+      <label className="field">Comments<select value={scope} onChange={(event) => setScope(event.target.value)}><option value="filtered">Current filters</option><option value="all">All comments</option></select></label>
+      <button className="button primary" type="button" onClick={download} disabled={Boolean(busy)}><FileDown size={15} /> {busy === "export" ? "Preparing…" : "Download"}</button>
+    </div>
+    <div className="flex flex-wrap gap-2">
+      {signedIn ? <>
+        <button className="button" type="button" onClick={() => save("bookmark")} disabled={Boolean(busy)} aria-pressed={saved}><Bookmark size={15} /> {saved ? "Remove analysis bookmark" : "Bookmark analysis"}</button>
+        <button className="button" type="button" onClick={() => save("report")} disabled={Boolean(busy)}>Save report</button>
+      </> : <Link className="button" href={"/login?callbackUrl=" + callback}>Log in to save this report</Link>}
+      {summary && <button className="button" onClick={() => copy(summary)} type="button"><Clipboard size={15} /> Copy summary</button>}
+      {reportUrl && <button className="button" onClick={() => copy(reportUrl)} type="button"><Clipboard size={15} /> Copy private report link</button>}
+    </div>
+    {message && <p className="meta-line" role="status">{message}</p>}
+  </section>;
 }

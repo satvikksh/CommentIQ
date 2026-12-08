@@ -6,7 +6,11 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "typecheck": "tsc --noEmit",
+    "test:integration": "node tests/integration.mjs",
+    "worker": "node --env-file-if-exists=.env.local scripts/analysis-worker.mjs",
+    "postinstall": "prisma generate --schema app/prisma/schema.prisma"
   },
   "dependencies": {
     "@better-auth/prisma-adapter": "^1.6.23",

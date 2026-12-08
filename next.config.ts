@@ -1,6 +1,10 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  serverExternalPackages: ["pdfkit"],
+  outputFileTracingIncludes: {
+    "/api/export/pdf": ["./node_modules/pdfkit/js/data/**/*"],
+  },
   turbopack: {
     root: __dirname,
   },

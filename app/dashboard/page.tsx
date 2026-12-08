@@ -1,168 +1,66 @@
-"use client";
+import type { Metadata } from "next";
+import Link from "next/link";
+import { ArrowUpRight, Bookmark, FileText, History, Plus } from "lucide-react";
+import { requireUser } from "@/lib/auth/server";
+import Workbench from "@/components/layout/Workbench";
+import { SentimentBars, SentimentTrend } from "@/components/dashboard/ReportCharts";
+import { dashboardData } from "@/services/dashboard.service";
+import { labelCategory } from "@/lib/category-label";
 
-import { useEffect, useState } from "react";
+export const metadata: Metadata = { title: "Dashboard" };
 
-import Sidebar from "@/components/dashboard/Sidebar";
-import TopNavbar from "@/components/dashboard/TopNavbar";
-import WelcomeBanner from "@/components/dashboard/WelcomeBanner";
-import DashboardHeader from "@/components/dashboard/DashboardHeader";
-import StatsCards from "@/components/dashboard/StatsCards";
-import QuickActions from "@/components/dashboard/QuickActions";
-import RecentAnalysis from "@/components/dashboard/RecentAnalysis";
-import AnalysisChart from "@/components/dashboard/AnalysisChart";
-import SentimentChart from "@/components/dashboard/SentimentChart";
-import CategoryChart from "@/components/dashboard/CategoryChart";
-import AIInsights from "@/components/dashboard/AIInsights";
-import TopCategories from "@/components/dashboard/TopCategories";
-import RecentComments from "@/components/dashboard/RecentComments";
-import ActivityFeed from "@/components/dashboard/ActivityFeed";
-
-interface DashboardData {
-  user: {
-    name?: string | null;
-    email?: string | null;
-    image?: string | null;
-  };
-  stats: {
-    totalAnalyses: number;
-    videosAnalyzed: number;
-    comments: number;
-    bookmarkedReports: number;
-    aiCategories: number;
-    positiveRate: number;
-    negativeRate: number;
-    neutralRate: number;
-  };
-  recentAnalyses: Array<{
-    id: string;
-    title?: string | null;
-    summary?: string | null;
-    totalComments: number;
-    overallSentiment?: string | null;
-    video: {
-      title: string;
-      channelTitle?: string | null;
-    };
-  }>;
-  categoryDistribution: Array<{ name: string; value: number }>;
-  sentiments: Array<{ sentiment: string; count: number; percentage: number }>;
-  monthlyActivity: Array<{ month: string; comments: number }>;
-  recentComments: Array<{
-    id: string;
-    author?: string | null;
-    text: string;
-    category?: string | null;
-    sentiment?: string | null;
-    likeCount: number;
-    publishedAt?: string | Date | null;
-    videoTitle: string;
-  }>;
-  recentActivity: Array<{
-    id: string;
-    action: string;
-    createdAt: string | Date;
-    title: string;
-    totalComments: number;
-    categoriesCount: number;
-  }>;
-  insights: {
-    summary?: string | null;
-    questions: string[];
-    featureRequests: string[];
-    complaints: string[];
-    recommendations: string[];
-    trendingTopics: string[];
-    mentionedProblems: string[];
-    actionableInsights: string[];
-  };
-}
-
-interface DashboardResponse {
-  success: boolean;
-  data?: DashboardData;
-  error?: string;
-}
-
-export default function DashboardPage() {
-  const [data, setData] = useState<DashboardData | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    async function loadDashboard() {
-      try {
-        setLoading(true);
-        setError(null);
-
-        const response = await fetch("/api/dashboard");
-        const payload = (await response.json()) as DashboardResponse;
-
-        if (!response.ok || !payload.success || !payload.data) {
-          throw new Error(payload.error ?? "Unable to load dashboard.");
-        }
-
-        setData(payload.data);
-      } catch (loadError) {
-        setError(loadError instanceof Error ? loadError.message : "Unable to load dashboard.");
-      } finally {
-        setLoading(false);
-      }
-    }
-
-    loadDashboard();
-  }, []);
-
-  return (
-    <div className="flex min-h-screen bg-zinc-950">
-      <Sidebar />
-
-      <div className="flex flex-1 flex-col">
-        <TopNavbar />
-
-        <main className="space-y-8 p-8">
-          <DashboardHeader />
-
-          {loading && (
-            <div className="grid gap-6 md:grid-cols-2 xl:grid-cols-4">
-              {Array.from({ length: 4 }).map((_, index) => (
-                <div key={index} className="h-36 animate-pulse rounded-3xl border border-white/10 bg-white/5" />
-              ))}
-            </div>
-          )}
-
-          {error && (
-            <div className="rounded-3xl border border-red-500/20 bg-red-500/10 p-6 text-red-200">
-              {error}
-            </div>
-          )}
-
-          {data && (
-            <>
-              <WelcomeBanner user={data.user} stats={data.stats} />
-              <StatsCards stats={data.stats} />
-              <QuickActions />
-
-              <div className="grid gap-8 xl:grid-cols-2">
-                <AnalysisChart data={data.monthlyActivity} />
-                <SentimentChart data={data.sentiments} />
-              </div>
-
-              <div className="grid gap-8 xl:grid-cols-2">
-                <AIInsights insights={data.insights} />
-                <TopCategories categories={data.categoryDistribution} />
-              </div>
-
-              <CategoryChart data={data.categoryDistribution} />
-              <RecentComments comments={data.recentComments} />
-
-              <div className="grid gap-8 xl:grid-cols-2">
-                <RecentAnalysis items={data.recentAnalyses} />
-                <ActivityFeed activities={data.recentActivity} />
-              </div>
-            </>
-          )}
-        </main>
-      </div>
+export default async function Dashboard() {
+  const user = await requireUser();
+  const data = await dashboardData(user.id);
+  const stats = [
+    ["Analyses", data.stats.totalAnalyses], ["Videos analyzed", data.stats.videosAnalyzed], ["Comments fetched", data.stats.fetched],
+    ["Comments classified", data.stats.classified], ["Saved reports", data.stats.savedReports], ["Bookmarked comments", data.stats.bookmarks],
+  ] as const;
+  return <Workbench><div className="stack">
+    <header className="flex flex-wrap justify-between items-end gap-3">
+      <div className="stack gap-2"><h1>Audience overview</h1><p className="muted">Your video analyses, audience sentiment, and saved comments.</p></div>
+      <Link className="button primary" href="/analyze"><Plus size={17} /> Analyze video</Link>
+    </header>
+    <div className="stats-grid">{stats.map(([label, count]) => <div className="panel stack gap-2" key={label}><p className="meta-line">{label}</p><p className="stat-value">{count.toLocaleString()}</p></div>)}</div>
+    <div className="flex flex-wrap gap-2">
+      <Link className="button" href="/history"><History size={16} /> History</Link>
+      <Link className="button" href="/reports"><FileText size={16} /> Saved reports</Link>
+      <Link className="button" href="/bookmarks"><Bookmark size={16} /> Bookmarks</Link>
     </div>
-  );
+    <div className="report-grid">
+      <section className="panel stack"><h2>Sentiment over time</h2><SentimentTrend rows={data.trends} /></section>
+      <section className="panel stack"><h2>Sentiment distribution</h2><SentimentBars counts={data.sentimentCounts} />
+        <div className="flex flex-wrap gap-2">{Object.entries(data.sentimentCounts).map(([key, value]) => <span className={"pill " + key.toLowerCase()} key={key}>{key} · {value.toLocaleString()}</span>)}</div>
+      </section>
+    </div>
+    <div className="report-grid">
+      <section className="panel stack">
+        <div className="flex flex-wrap items-center justify-between gap-2"><h2>Recent analyses</h2><Link className="text-link text-sm" href="/history">View history</Link></div>
+        {data.recent.length ? data.recent.map((report) => <Link className="list-row" key={report.id} href={"/results?analysisId=" + report.id}>
+          <div className="stack gap-1"><h3>{report.title ?? report.video.title}</h3><p className="meta-line">{report.totalComments.toLocaleString()} fetched · {report.createdAt.toISOString().slice(0, 10)}</p></div>
+          <ArrowUpRight size={16} className="accent-text" />
+        </Link>) : <p className="notice">Your completed analyses will appear here.</p>}
+      </section>
+      <section className="panel stack"><h2>Category distribution</h2>
+        {data.categoryCounts.length ? data.categoryCounts.map(({ name, count }) => <div className="list-row" key={name}>
+          <span className={"pill " + name}>{labelCategory(name)}</span><span className="meta-line">{count.toLocaleString()} comments</span>
+        </div>) : <p className="notice">Category totals will appear after your first classification.</p>}
+      </section>
+    </div>
+    <div className="report-grid">
+      <section className="panel stack"><h2>Recent comments</h2>
+        {data.recentComments.length ? data.recentComments.map((comment) => <article className="list-row" key={comment.id}>
+          <div className="stack gap-1 min-w-0"><strong className="text-sm">{comment.author ?? "Unknown author"}</strong><p className="comment-text line-clamp-2">{comment.text}</p></div>
+          <Link className="text-link text-sm" href={"/results?analysisId=" + comment.analysisId}>Open analysis</Link>
+        </article>) : <p className="notice">No comments in your workspace yet.</p>}
+      </section>
+      <section className="panel stack">
+        <div className="flex flex-wrap items-center justify-between gap-2"><h2>Recent activity</h2><Link className="text-link text-sm" href="/dashboard/notifications">All activity</Link></div>
+        {data.activity.length ? data.activity.slice(0, 5).map((entry) => <div className="list-row" key={entry.id}>
+          <Link className="text-link text-sm" href={"/results?analysisId=" + entry.analysisId}>{entry.analysis.title ?? "Analysis"}</Link>
+          <time className="meta-line" dateTime={entry.createdAt.toISOString()}>{entry.createdAt.toISOString().slice(0, 10)}</time>
+        </div>) : <p className="notice">Your analysis activity will appear here.</p>}
+      </section>
+    </div>
+  </div></Workbench>;
 }

@@ -1,0 +1,99 @@
+import http from "node:http";
+
+export const youtubeId = "QaVideo1234";
+export const partialId = "QaParti1234";
+export const failedId = "QaFaild1234";
+export const repliesId = "QaReply1234";
+const stamp = "2026-01-01T08:00:00.000Z";
+
+export const mail = [];
+export const modelsUsed = new Set();
+export let classificationRequests = 0;
+export function startFixtures(port) {
+  let firstLimit = true;
+  let firstInvalid = true;
+  let firstReasoning = true;
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    const send = (data, status = 200) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(data));
+    };
+    if (url.pathname.endsWith("/videos")) {
+      const id = url.searchParams.get("id");
+      if (id === failedId) return send({ items: [] });
+      return send({ items: [{
+        id, snippet: { title: "QA video " + id, description: "Fixture description", channelId: "test-channel", channelTitle: "QA channel", publishedAt: stamp, thumbnails: {} },
+        statistics: { viewCount: "2147484647", likeCount: "200", commentCount: "1423" }, contentDetails: { duration: "PT4M7S" },
+      }] });
+    }
+    const makeComment = (video, index, parentId) => ({
+      id: video + "_" + (parentId ? "reply_" : "") + index,
+      snippet: {
+        authorDisplayName: index === 1 ? "Fórmula" : "Viewer " + index,
+        authorChannelId: { value: "user-" + index },
+        authorProfileImageUrl: "https://yt3.ggpht.com/avatar",
+        textOriginal: index === 1 ? "  =Café 👋, 東京\nنسخة أصلية" :
+          index === 2 ? "long comment " + "時計 🙂 ".repeat(1000) : "What about automation? " + index,
+        textDisplay: "Changed display text", likeCount: index,
+        publishedAt: new Date(Date.parse(stamp) + index * 1000).toISOString(), updatedAt: stamp, parentId,
+      },
+    });
+    if (url.pathname.endsWith("/commentThreads")) {
+      const id = url.searchParams.get("videoId");
+      const start = Number(url.searchParams.get("pageToken") ?? 0);
+      const size = Number(url.searchParams.get("maxResults"));
+      const end = Math.min(start + size, id === repliesId ? 5 : 1200);
+      const items = Array.from({ length: end - start }, (_, position) => {
+        const index = start > 0 && size > 2 && position === 0 ? start - 1 : start + position;
+        return { id: "thread-" + index, snippet: { topLevelComment: makeComment(id, index), totalReplyCount: id === repliesId && index === 0 ? 3 : 0 } };
+      });
+      return send({ items, nextPageToken: end < (id === repliesId ? 5 : 1200) ? String(end) : undefined });
+    }
+    if (url.pathname.endsWith("/comments")) {
+      const parentId = url.searchParams.get("parentId");
+      const size = Number(url.searchParams.get("maxResults"));
+      return send({ items: Array.from({ length: Math.min(size, 3) }, (_, index) => makeComment(repliesId, index, parentId)) });
+    }
+    if (url.pathname.endsWith("/models")) {
+      return send({ data: [
+        { id: "qa/free", context_length: 16_000, pricing: { prompt: "0", completion: "0" }, supported_parameters: ["structured_outputs", "response_format"] },
+        { id: "qa/fallback", context_length: 16_000, pricing: { prompt: "0", completion: "0" } },
+        { id: "qa/paid", context_length: 16_000, pricing: { prompt: "0.01", completion: "0.03" } },
+      ] });
+    }
+    let input = "";
+    for await (const chunk of req) input += chunk;
+    const payload = JSON.parse(input || "{}");
+    if (url.pathname === "/mail") {
+      mail.push(payload);
+      return send({ accepted: true });
+    }
+    if (url.pathname.endsWith("/chat/completions")) {
+      modelsUsed.add(payload.model);
+      if (!["qa/free", "qa/fallback"].includes(payload.model) || payload.provider.max_price.completion !== 0) return send({}, 400);
+      const data = JSON.parse(payload.messages[1].content);
+      const completion = (content) => send({ choices: [{ finish_reason: "stop", message: { content } }] });
+      if (!data.comments) return completion(JSON.stringify({
+        summary: "Viewers asked about automation.", trendingTopics: ["Automation"], praise: [], complaints: [],
+        questions: ["What about automation?"], suggestions: [], featureRequests: [], bugReports: [],
+        spam: [], userIntent: [], actionableInsights: ["Address automation in the next video."], keywords: ["automation"],
+      }));
+      classificationRequests++;
+      if (firstLimit) { firstLimit = false; res.setHeader("Retry-After", "1"); return send({}, 429); }
+      if (firstInvalid) { firstInvalid = false; return completion("{bad json"); }
+      if (firstReasoning && classificationRequests >= 5) { firstReasoning = false; return send({ choices: [{ finish_reason: "stop", message: { content: null, reasoning: "No final response" } }] }); }
+      const rows = data.comments.filter(({ id }) => id !== partialId + "_0").map(({ id }) => ({
+        id, category: id.endsWith("_1") ? "requests" : "questions",
+        sentiment: id.endsWith("_1") ? "Positive" : "Negative",
+        tags: ["automation"], language: data.language ? "en" : "",
+      }));
+      return completion(JSON.stringify({ classifications: [...rows, { id: "foreign-id", category: "spam", sentiment: "Neutral", tags: [], language: "" }] }));
+    }
+    return send({}, 404);
+  });
+  return new Promise((resolve, reject) => {
+    server.on("error", reject);
+    server.listen(port, "127.0.0.1", () => resolve(server));
+  });
+}

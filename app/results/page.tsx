@@ -1,160 +1,101 @@
-"use client";
-
-import { useEffect, useState } from "react";
+import type { Metadata } from "next";
+import Image from "next/image";
 import Link from "next/link";
-import { ArrowRight, BarChart3 } from "lucide-react";
+import { ArrowUpRight, Play } from "lucide-react";
+import Workbench from "@/components/layout/Workbench";
+import ResultsExplorer from "@/components/analysis/ResultsExplorer";
+import { SentimentBars } from "@/components/dashboard/ReportCharts";
+import { reportOwner } from "@/lib/auth/report-owner";
+import { getOwnedReport, reportMetrics } from "@/services/report.service";
+import { prisma } from "@/lib/prisma";
 
-import AnalysisSummary from "@/app/components/analysis/AnalysisSummary";
-import SentimentCommentSections from "@/app/components/analysis/SentimentCommentSections";
-import Sidebar from "@/app/components/dashboard/Sidebar";
-import TopNavbar from "@/app/components/dashboard/TopNavbar";
-import { Button } from "@/app/components/ui/button";
+export const metadata: Metadata = { title: "Analysis results" };
 
-interface ResultComment {
-  id: string;
-  author?: string | null;
-  text: string;
-  sentiment?: string | null;
-  likeCount?: number | null;
-  publishedAt?: string | Date | null;
-}
+type Snapshot = {
+  id: string; title: string; thumbnail: string | null; channelTitle: string | null; channelId: string | null;
+  description: string | null; duration: string | null; publishedAt: string | null; views: number | null;
+  likes: number | null; comments: number | null;
+};
 
-interface ResultAnalysis {
-  id: string;
-  summary: string;
-  totalComments?: number;
-  categories: unknown[];
-  comments: ResultComment[];
-  aiMetadata?: {
-    statistics?: {
-      positive?: number;
-      neutral?: number;
-      negative?: number;
-    };
-  } | null;
-}
+const sections = [
+  ["trendingTopics", "Discussion topics"], ["praise", "Positive highlights"], ["complaints", "Common complaints"],
+  ["questions", "Frequently asked questions"], ["suggestions", "Suggestions"], ["featureRequests", "Feature requests"],
+  ["bugReports", "Reported bugs"], ["userIntent", "Audience expectations"], ["actionableInsights", "Creator next steps"],
+  ["spam", "Spam signals"], ["keywords", "Keywords"],
+] as const;
 
-interface HistoryDetailResponse {
-  success: boolean;
-  data?: ResultAnalysis;
-  error?: string;
-}
+export default async function ResultsPage({ searchParams }: { searchParams: Promise<{ analysisId?: string }> }) {
+  const { analysisId } = await searchParams;
+  const owner = await reportOwner();
+  const report = typeof analysisId === "string" ? await getOwnedReport(analysisId, owner) : null;
+  if (!report) return <Workbench><div className="narrow panel stack"><h1>{analysisId ? "Analysis unavailable" : "Analysis results"}</h1>
+    <p className="muted">{analysisId ? "This report may require the account or guest session that created it." : "Analyze a video or open a report from your history."}</p>
+    <div className="flex flex-wrap gap-2"><Link className="button primary" href="/analyze">Analyze a video</Link>
+      {owner.userId ? <Link className="button" href="/history">History</Link> : <Link className="button" href={"/login?callbackUrl=" + encodeURIComponent("/results?analysisId=" + (analysisId ?? ""))}>Log in</Link>}
+    </div></div></Workbench>;
 
-function isResultAnalysis(value: unknown): value is ResultAnalysis {
-  if (!value || typeof value !== "object") {
-    return false;
-  }
+  const [metrics, settings] = await Promise.all([
+    reportMetrics(report.id),
+    owner.userId ? prisma.settings.findUnique({ where: { userId: owner.userId }, select: { exportPreferences: true } }) : null,
+  ]);
+  const storedFormat = (settings?.exportPreferences as { format?: string } | null)?.format;
+  const preferredFormat = storedFormat && ["csv", "pdf", "json"].includes(storedFormat) ? storedFormat : undefined;
+  const metadata = (report.aiMetadata ?? {}) as Record<string, unknown>;
+  const video = { ...report.video, ...report.videoSnapshot as Snapshot | null };
+  const unclassified = metrics.fetched - metrics.classified;
+  const coverage = metrics.fetched ? Math.round(metrics.classified * 1000 / metrics.fetched) / 10 : 0;
+  const sentimentTotal = Object.values(metrics.sentimentCounts).reduce((a, b) => a + b, 0);
+  const totals = [
+    ["Views", video.views], ["Likes", video.likes], ["YouTube comments", video.comments],
+    ["Fetched", metrics.fetched], ["Classified", metrics.classified], ["Coverage", coverage + "%"],
+  ] as const;
+  const external = "https://www.youtube.com/watch?v=" + encodeURIComponent(report.video.youtubeId);
 
-  const analysis = value as Partial<ResultAnalysis>;
-
-  return (
-    typeof analysis.id === "string" &&
-    typeof analysis.summary === "string" &&
-    Array.isArray(analysis.categories) &&
-    Array.isArray(analysis.comments)
-  );
-}
-
-export default function ResultsPage() {
-  const [analysis, setAnalysis] = useState<ResultAnalysis | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const analysisId = params.get("analysisId");
-
-    if (!analysisId) {
-      return;
-    }
-
-    const controller = new AbortController();
-
-    async function loadAnalysis() {
-      try {
-        setLoading(true);
-        setError(null);
-
-        const response = await fetch(`/api/history/${analysisId}`, {
-          signal: controller.signal,
-        });
-        const data = (await response.json()) as HistoryDetailResponse;
-
-        if (!response.ok || !data.success || !isResultAnalysis(data.data)) {
-          throw new Error(data.error ?? "Unable to load analysis results.");
-        }
-
-        setAnalysis(data.data);
-      } catch (loadError) {
-        if (loadError instanceof DOMException && loadError.name === "AbortError") {
-          return;
-        }
-
-        setError(loadError instanceof Error ? loadError.message : "Unable to load analysis results.");
-      } finally {
-        setLoading(false);
-      }
-    }
-
-    loadAnalysis();
-
-    return () => controller.abort();
-  }, []);
-
-  return (
-    <div className="flex min-h-screen bg-zinc-950 text-white">
-      <Sidebar />
-
-      <div className="flex flex-1 flex-col">
-        <TopNavbar />
-
-        <main className="flex-1 overflow-y-auto p-6 lg:p-8">
-          {loading && (
-            <div className="mx-auto max-w-7xl space-y-6">
-              <div className="h-80 animate-pulse rounded-3xl border border-white/10 bg-white/5" />
-              <div className="h-96 animate-pulse rounded-3xl border border-white/10 bg-white/5" />
-            </div>
-          )}
-
-          {error && (
-            <section className="mx-auto w-full max-w-3xl rounded-3xl border border-red-500/20 bg-red-500/10 p-8 text-center text-red-100">
-              {error}
-            </section>
-          )}
-
-          {!loading && !error && analysis && (
-            <div className="mx-auto max-w-7xl space-y-8">
-              <AnalysisSummary analysis={analysis} />
-              <SentimentCommentSections comments={analysis.comments} />
-            </div>
-          )}
-
-          {!loading && !error && !analysis && (
-            <div className="flex min-h-[calc(100vh-8rem)] items-center justify-center">
-              <section className="w-full max-w-3xl rounded-3xl border border-white/10 bg-white/5 p-8 text-center">
-                <div className="mx-auto mb-5 flex h-16 w-16 items-center justify-center rounded-2xl bg-red-500/10">
-                  <BarChart3 className="h-8 w-8 text-red-400" />
-                </div>
-                <h1 className="text-3xl font-black">Analysis Results</h1>
-                <p className="mx-auto mt-3 max-w-xl text-zinc-400">
-                  Completed reports are available from the analyze page after a run, and previous reports live in history.
-                </p>
-                <div className="mt-8 flex flex-col justify-center gap-3 sm:flex-row">
-                  <Button asChild className="bg-red-600 hover:bg-red-700">
-                    <Link href="/analyze">
-                      New Analysis
-                      <ArrowRight className="ml-2 h-4 w-4" />
-                    </Link>
-                  </Button>
-                  <Button asChild variant="outline">
-                    <Link href="/history">Open History</Link>
-                  </Button>
-                </div>
-              </section>
-            </div>
-          )}
-        </main>
-      </div>
+  return <Workbench><div className="stack">
+    <div className="flex justify-between flex-wrap items-center gap-2">
+      <p className="kicker">Analysis results</p><Link className="button" href="/analyze">Analyze another video</Link>
     </div>
-  );
+    <section className="panel stack">
+      <div className="grid gap-5 md:grid-cols-[minmax(0,16rem)_1fr] items-center">
+        {video.thumbnail ? <Image className="image-box" src={video.thumbnail} alt="" width={560} height={315} priority /> :
+          <div className="image-box grid place-items-center"><Play size={36} className="accent-text" /></div>}
+        <div className="stack gap-2">
+          <h1>{video.title}</h1>
+          <p className="meta-line">{video.channelTitle ?? "Channel unavailable"} {video.publishedAt && <span>· {new Date(video.publishedAt).toISOString().slice(0, 10)}</span>}
+            {video.duration && <span>· {video.duration.replace(/^PT/, "").toLowerCase()}</span>}</p>
+          <a href={external} className="text-link text-sm inline-flex gap-1 items-center w-fit" target="_blank" rel="noreferrer">Open on YouTube <ArrowUpRight size={15} /></a>
+          {video.description && <details className="text-sm"><summary>Video description</summary><p className="comment-text muted mt-2">{video.description}</p></details>}
+        </div>
+      </div>
+      <div className="stats-grid">{totals.map(([label, value]) => <div key={label} className="stat-box"><div className="stat-value">{value?.toLocaleString() ?? "—"}</div><p className="meta-line">{label}</p></div>)}</div>
+      {typeof metadata.collectionIssue === "string" && <p className="notice danger">Comment collection ended early. {metadata.collectionIssue}</p>}
+      {unclassified > 0 && <p className="notice">{unclassified.toLocaleString()} {unclassified === 1 ? "comment is" : "comments are"} missing a category or sentiment. All fetched comments are available below. {typeof metadata.classificationIssue === "string" ? metadata.classificationIssue : ""}</p>}
+    </section>
+    <div className="report-grid">
+      <section className="panel stack">
+        <div className="flex items-center justify-between flex-wrap gap-2"><h2>AI summary</h2>{report.overallSentiment && <span className={"pill " + report.overallSentiment.toLowerCase()}>{report.overallSentiment} audience sentiment</span>}</div>
+        <p className="comment-text">{report.summary ?? "An AI summary is currently unavailable for this report."}</p>
+        {typeof metadata.summarySampleSize === "number" && <p className="meta-line">Generated from classification totals and {metadata.summarySampleSize} sampled comments.</p>}
+        {sections.map(([key, title]) => {
+          const values = metadata[key];
+          const items = Array.isArray(values) ? values.filter((value): value is string => typeof value === "string" && Boolean(value.trim())) : [];
+          if (!items.length) return null;
+          return <details key={key} className="border-t pt-2 text-sm"><summary className="font-semibold">{title}</summary><ul className="list-disc pl-5 mt-2 stack gap-1 muted">
+            {items.map((item, index) => <li key={index}>{item}</li>)}
+          </ul></details>;
+        })}
+      </section>
+      <section className="panel stack">
+        <h2>Sentiment</h2><SentimentBars counts={metrics.sentimentCounts} />
+        <dl className="stack gap-2">{Object.entries(metrics.sentimentCounts).map(([label, value]) => <div key={label} className="list-row">
+          <dt className={"pill " + label.toLowerCase()}>{label}</dt><dd className="meta-line">{value.toLocaleString()} · {sentimentTotal ? Math.round(value * 1000 / sentimentTotal) / 10 : 0}%</dd>
+        </div>)}
+          {metrics.fetched > sentimentTotal && <div className="list-row"><dt className="pill">Unclassified sentiment</dt><dd className="meta-line">{metrics.fetched - sentimentTotal}</dd></div>}
+        </dl>
+      </section>
+    </div>
+    <ResultsExplorer id={report.id} videoId={report.video.youtubeId} signedIn={Boolean(owner.userId)}
+      categoryCounts={metrics.categoryCounts} classified={metrics.classified} uncategorized={metrics.uncategorized}
+      summary={report.summary} saved={report.isBookmarked} preferredFormat={preferredFormat} />
+  </div></Workbench>;
 }

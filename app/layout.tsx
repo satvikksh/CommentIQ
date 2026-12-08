@@ -1,19 +1,15 @@
 import type { Metadata } from "next";
+import { getInitialTheme } from "@/lib/server-theme";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "CommentIQ",
-  description: "AI-powered YouTube comment analysis.",
+  title: { default: "CommentIQ — YouTube Comment Analysis", template: "%s · CommentIQ" },
+  description: "Explore what viewers are asking, praising, and requesting in YouTube comments.",
 };
 
-export default function RootLayout({
-  children,
-}: Readonly<{
-  children: React.ReactNode;
-}>) {
-  return (
-    <html lang="en" className="h-full antialiased">
-      <body className="min-h-full flex flex-col">{children}</body>
-    </html>
-  );
+export default async function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
+  const theme = await getInitialTheme();
+  return <html lang="en" data-theme={theme}>
+    <body><a className="skip-link" href="#main">Skip to content</a>{children}</body>
+  </html>;
 }
