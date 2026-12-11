@@ -1,6 +1,7 @@
 import { getOpenRouterConfig, OpenRouterError } from "./client";
 
-type OpenRouterModel = {
+export type OpenRouterModel = {
+  name?: string;
   id: string;
   context_length: number;
   supported_parameters?: string[];
@@ -25,20 +26,20 @@ function providerError(response: Response) {
   return new OpenRouterError(messages[response.status] ?? "OpenRouter is temporarily unavailable.", response.status, Math.max(0, retryMs || 0));
 }
 
-async function routerFetch(url: string, init: RequestInit) {
+async function routerFetch(url: string, init: RequestInit, timeoutMs: number) {
   try {
-    return await fetch(url, { ...init, cache: "no-store", redirect: "error", signal: AbortSignal.timeout(19_000) });
+    return await fetch(url, { ...init, cache: "no-store", redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
   } catch {
     throw new OpenRouterError("OpenRouter did not respond in time.", 504);
   }
 }
 
-async function loadCatalog(config: Config): Promise<OpenRouterModel[]> {
+export async function loadCatalog(config: Config): Promise<OpenRouterModel[]> {
   const url = config.baseURL + "/models";
   if (catalog?.url === url && catalog.expiresAt > Date.now()) return catalog.models;
   if (pendingCatalog?.url === url) return pendingCatalog.request;
   const request = (async () => {
-    const response = await routerFetch(url, { headers: { Authorization: "Bearer " + config.apiKey } });
+    const response = await routerFetch(url, { headers: { Authorization: "Bearer " + config.apiKey } }, config.timeoutMs);
     if (!response.ok) throw providerError(response);
     const payload = await response.json().catch(() => null);
     if (!Array.isArray(payload?.data)) throw new OpenRouterError("OpenRouter returned an invalid model catalog.", 502);
@@ -73,8 +74,9 @@ export async function chatWithAI(options: {
   schema: object;
   attempt: number;
   outputTokens: number;
+  config?: Config;
 }) {
-  const config = getOpenRouterConfig();
+  const config = options.config ?? getOpenRouterConfig();
   const models = await getAvailableModels(config);
   const model = models[options.attempt % models.length];
   const structured = model.supported_parameters?.includes("structured_outputs") && model.supported_parameters.includes("response_format");
@@ -88,10 +90,11 @@ export async function chatWithAI(options: {
         { role: "user", content: JSON.stringify(options.data) },
       ],
       max_tokens: options.outputTokens,
+      ...(model.supported_parameters?.includes("temperature") ? { temperature: config.temperature } : {}),
       ...(structured ? { response_format: { type: "json_schema", json_schema: { name: "commentiq", strict: true, schema: options.schema } } } : {}),
       provider: { require_parameters: Boolean(structured), ...(config.allowPaid ? {} : { max_price: { prompt: 0, completion: 0, request: 0 } }) },
     }),
-  });
+  }, config.timeoutMs);
   if (!response.ok) throw providerError(response);
   const payload = await response.json().catch(() => null);
   const choice = payload?.choices?.[0];

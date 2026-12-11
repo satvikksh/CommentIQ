@@ -1,3 +1,4 @@
+import { getPlatform } from "@/services/platform";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getSessionUser } from "@/lib/auth/session";
@@ -11,6 +12,7 @@ export async function POST(req: NextRequest) {
   if (!sameOrigin(req)) return NextResponse.json({ success: false, error: "Request origin is not allowed." }, { status: 403 });
   const user = await getSessionUser(req);
   if (!user) return NextResponse.json({ success: false, error: "Sign in to save this report." }, { status: 401 });
+  if (!(await getPlatform()).features.reports) return NextResponse.json({ success: false, error: "This feature is currently unavailable." }, { status: 403 });
   const parsed = input.safeParse(await readJsonBody(req));
   if (!parsed.success) return NextResponse.json({ success: false, error: "Invalid report request." }, { status: 400 });
   const analysisId = parsed.data.analysisId;

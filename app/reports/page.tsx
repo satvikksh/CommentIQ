@@ -1,3 +1,4 @@
+import { getPlatform } from "@/services/platform";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { requireUser } from "@/lib/auth/server";
@@ -10,6 +11,8 @@ const limit = 20;
 
 export default async function Reports({ searchParams }: { searchParams: Promise<{ page?: string }> }) {
   const { id } = await requireUser();
+  const { features } = await getPlatform();
+  if (!features.reports) return <Workbench><section className="panel stack"><h1>Feature unavailable</h1><p>This feature is currently disabled.</p></section></Workbench>;
   const { page: input } = await searchParams;
   const page = input && /^\d{1,4}$/.test(input) ? Math.max(1, Number(input)) : 1;
   const where = { userId: id, analysis: { userId: id, ...publishedReport } };
@@ -21,7 +24,7 @@ export default async function Reports({ searchParams }: { searchParams: Promise<
     prisma.savedReport.count({ where }),
   ]);
   return <Workbench><div className="stack">
-    <div className="flex flex-wrap items-center justify-between gap-2"><h1>Saved reports</h1><Link className="button" href="/history?bookmarked=true">Bookmarked analyses</Link></div>
+    <div className="flex flex-wrap items-center justify-between gap-2"><h1>Saved reports</h1>{features.history && features.bookmarks && <Link className="button" href="/history?bookmarked=true">Bookmarked analyses</Link>}</div>
     <section className="panel stack">
       {reports.length ? reports.map((report) => <article className="list-row" key={report.id}>
         <div className="stack gap-1"><Link className="text-link" href={"/report/" + report.id}>{report.name ?? report.analysis.title ?? "Analysis report"}</Link>

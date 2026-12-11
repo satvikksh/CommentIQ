@@ -3,7 +3,7 @@ import type { NextRequest, NextResponse } from "next/server";
 import { prisma } from "./prisma";
 import { retryDatabase } from "./request-policy";
 
-export const ANONYMOUS_ANALYSIS_LIMIT = 5;
+import { DEFAULT_GUEST_ATTEMPTS } from "./analysis-contract";
 const guestCookie = "commentiq_guest";
 
 function signature(value: string) {
@@ -28,7 +28,7 @@ export function readGuest(cookies: Pick<NextRequest["cookies"], "get">) {
   if (!legacy) return null;
   try {
     const count = Number(JSON.parse(Buffer.from(legacy, "base64url").toString("utf8")).count);
-    return { id: signature("legacy:" + legacy), legacyCount: Number.isSafeInteger(count) ? Math.max(0, Math.min(5, count)) : 0 };
+    return { id: signature("legacy:" + legacy), legacyCount: Number.isSafeInteger(count) ? Math.max(0, Math.min(DEFAULT_GUEST_ATTEMPTS, count)) : 0 };
   } catch {
     return null;
   }

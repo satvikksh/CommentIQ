@@ -2,6 +2,8 @@ import type { Prisma } from "@prisma/client";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
 import { sentiments } from "@/lib/analysis-contract";
+import type { Platform } from "@/lib/platform-contract";
+import { getPlatform } from "./platform";
 import { objectIdPattern } from "@/lib/request-policy";
 
 export const publishedStatuses = ["completed", "incomplete"];
@@ -19,11 +21,52 @@ export const commentPaging = commentFilters.extend({
   limit: z.coerce.number().int().min(1).max(50).default(20),
 });
 
-export async function getOwnedReport(id: string, owner: ReportIdentity) {
+export function reportAccess(settings: Platform, isGuest: boolean) {
+  return {
+    categories: settings.features.categorization && (!isGuest || settings.guest.categories),
+    sentiment: settings.features.sentiment,
+    summary: settings.features.summary && (!isGuest || settings.guest.summary),
+    export: !isGuest || settings.guest.export,
+    search: settings.features.search, filtering: settings.features.filtering,
+    bookmarks: settings.features.bookmarks, reports: settings.features.reports, history: settings.features.history,
+  };
+}
+
+export type ReportAccess = ReturnType<typeof reportAccess>;
+
+export function reportFilters(input: CommentFilters, access: ReportAccess) {
+  if ((!access.search && input.search) || (!access.categories && input.category) || (!access.sentiment && input.sentiment) ||
+      (!access.filtering && (input.category || input.sentiment || input.sort !== "likes"))) return null;
+  return input;
+}
+
+export function visibleComment<T extends { category: string | null; sentiment: string | null; classificationStatus: string | null; tags: unknown }>(
+  comment: T, access: ReportAccess,
+): T {
+  return { ...comment, category: access.categories ? comment.category : null, sentiment: access.sentiment ? comment.sentiment : null,
+    tags: access.categories ? comment.tags : [], classificationStatus: access.categories || access.sentiment ? comment.classificationStatus : null };
+}
+
+export function visibleReport<T extends Awaited<ReturnType<typeof getOwnedReport>>>(report: NonNullable<T>, access: ReportAccess) {
+  const summaryFields = ["keywords", "featureRequests", "bugReports", "questions", "complaints", "spam", "recommendations"] as const;
+  const metadata = report.aiMetadata as Prisma.JsonObject | null;
+  return {
+    ...report, categories: access.categories ? report.categories : [], overallSentiment: access.sentiment ? report.overallSentiment : null,
+    summary: access.summary ? report.summary : null,
+    aiMetadata: access.summary && access.sentiment ? report.aiMetadata : {
+      collectionIssue: metadata?.collectionIssue ?? null, classificationIssue: metadata?.classificationIssue ?? null,
+      ...(access.sentiment && { statistics: metadata?.statistics ?? null }),
+      ...(access.summary && Object.fromEntries(Object.entries(metadata ?? {}).filter(([key]) => key !== "statistics"))),
+    },
+    ...(!access.summary && Object.fromEntries(summaryFields.map((key) => [key, null]))),
+  };
+}
+
+export async function getOwnedReport(id: string, owner: ReportIdentity, settings?: Platform) {
   if (!objectIdPattern.test(id)) return null;
   const ownership: Prisma.AnalysisWhereInput[] = [];
   if (owner.userId) ownership.push({ userId: owner.userId });
-  if (owner.guestId) ownership.push({ guestId: owner.guestId, userId: null });
+  if (owner.guestId && (settings ?? await getPlatform()).guest.reports) ownership.push({ guestId: owner.guestId, userId: null });
   if (ownership.length === 0) return null;
   return prisma.analysis.findFirst({
     where: { id, ...publishedReport, OR: ownership }, include: { video: true, categories: true },
@@ -43,8 +86,8 @@ export function filterComments(analysisId: string, filters: CommentFilters) {
     OR: [{ text: { contains: filters.search, mode: "insensitive" } }, { author: { contains: filters.search, mode: "insensitive" } }],
   });
   if (filters.category) conditions.push(filters.category === "unclassified" ?
-    { OR: [missingClassification("category"), missingClassification("sentiment")] } :
-    { category: { equals: filters.category, mode: "insensitive" }, ...hasSentiment });
+    missingClassification("category") :
+    { category: { equals: filters.category, mode: "insensitive" } });
   if (filters.sentiment) conditions.push(filters.sentiment === "unclassified" ? missingClassification("sentiment") :
     { sentiment: { equals: filters.sentiment, mode: "insensitive" } });
   const direction = filters.sort === "oldest" ? "asc" : "desc";
@@ -65,8 +108,8 @@ export const hasSentiment = { sentiment: { in: [...sentiments], mode: "insensiti
 export async function commentMetrics(scope: Prisma.CommentWhereInput) {
   const [fetched, classified, categoryRows, sentimentRows] = await Promise.all([
     prisma.comment.count({ where: scope }),
-    prisma.comment.count({ where: { AND: [scope, hasCategory, hasSentiment] } }),
-    prisma.comment.groupBy({ by: ["category"], where: { AND: [scope, hasCategory, hasSentiment] }, _count: { _all: true } }),
+    prisma.comment.count({ where: { AND: [scope, { OR: [hasCategory, hasSentiment] }] } }),
+    prisma.comment.groupBy({ by: ["category"], where: { AND: [scope, hasCategory] }, _count: { _all: true } }),
     prisma.comment.groupBy({ by: ["sentiment"], where: { AND: [scope, hasSentiment] }, _count: { _all: true } }),
   ]);
   const sentimentCounts = { Positive: 0, Negative: 0, Neutral: 0 };

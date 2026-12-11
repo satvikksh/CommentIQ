@@ -1,9 +1,11 @@
 import { getSessionCookie } from "better-auth/cookies";
 import { NextResponse, type NextRequest } from "next/server";
 
+const privateRoutes = /^\/(dashboard|history|settings|profile|bookmarks|reports|report|ai|recharge|support)(?:\/|$)/;
+
 export function proxy(req: NextRequest) {
   const path = req.nextUrl.pathname + req.nextUrl.search;
-  if (!getSessionCookie(req)) {
+  if (privateRoutes.test(req.nextUrl.pathname) && !getSessionCookie(req)) {
     const login = new URL("/login", req.url);
     login.searchParams.set("callbackUrl", path);
     return NextResponse.redirect(login);
@@ -14,5 +16,5 @@ export function proxy(req: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/dashboard/:path*", "/history/:path*", "/settings/:path*", "/profile/:path*", "/bookmarks/:path*", "/reports/:path*", "/report/:path*", "/ai/:path*"],
+  matcher: ["/((?!api/|_next/|.*\\.[^/]+$).*)"],
 };

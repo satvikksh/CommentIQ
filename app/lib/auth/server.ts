@@ -1,12 +1,11 @@
 import { cache } from "react";
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
-import { auth } from "./auth";
+import { accountForSession } from "./session";
 import { safeCallback } from "./validation";
 
 export const getServerUser = cache(async () => {
-  const session = await auth.api.getSession({ headers: await headers() });
-  return session?.user ?? null;
+  return accountForSession(await headers());
 });
 
 export async function requireUser() {

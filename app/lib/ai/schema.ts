@@ -1,15 +1,13 @@
 import { z } from "zod";
-import { categories, sentiments } from "../analysis-contract";
+import { sentiments } from "../analysis-contract";
 
 export const classificationSchema = z.object({
   id: z.string(),
-  category: z.enum(categories),
+  category: z.string(),
   sentiment: z.enum(sentiments),
   tags: z.array(z.string().max(60)).max(4),
   language: z.string().max(32),
 });
-
-export const classificationEnvelope = z.object({ classifications: z.array(classificationSchema) });
 
 const points = z.array(z.string().trim().min(1).max(500)).max(8);
 export const summarySchema = z.object({

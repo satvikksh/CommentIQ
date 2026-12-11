@@ -6,6 +6,8 @@ import { prisma } from "../prisma";
 import { claimGuest, readGuest } from "../anonymousUsage";
 import { rateAllowed } from "../request-policy";
 import { passwordSchema, registrationSchema } from "./validation";
+import { getPlatform } from "@/services/platform";
+import { getWallet } from "@/services/token-wallet";
 
 export const recoveryConfigured = Boolean(process.env.PASSWORD_RESET_WEBHOOK_URL?.trim());
 
@@ -23,7 +25,20 @@ export const auth = betterAuth({
   },
   verification: { storeIdentifier: "hashed" },
   session: { expiresIn: 30 * 24 * 60 * 60, updateAge: 24 * 60 * 60 },
-  user: { additionalFields: { termsAccepted: { type: "boolean", required: false } } },
+  user: { additionalFields: {
+    termsAccepted: { type: "boolean", required: false },
+    suspendedAt: { type: "date", required: false, input: false, returned: false },
+    analysisRestricted: { type: "boolean", required: false, input: false, returned: false },
+    rechargeRestricted: { type: "boolean", required: false, input: false, returned: false },
+    welcomeTokensAtSignup: { type: "number", required: false, input: false, returned: false },
+    welcomeExpiryDaysAtSignup: { type: "number", required: false, input: false, returned: false },
+  } },
+  databaseHooks: { user: { create: { before: async (user) => {
+    const settings = await getPlatform();
+    if (!settings.features.registration || settings.features.maintenance) throw new APIError("FORBIDDEN", { message: "Registration is currently closed." });
+    return { data: { ...user, welcomeTokensAtSignup: settings.features.welcome ? settings.tokens.welcome : 0,
+      welcomeExpiryDaysAtSignup: settings.tokens.welcomeExpiryDays } };
+  } } } },
   rateLimit: {
     enabled: true,
     customRules: {
@@ -43,7 +58,13 @@ export const auth = betterAuth({
         }
         ctx.body = { ...ctx.body, email };
       }
+      if (ctx.path === "/sign-in/email" && typeof ctx.body?.email === "string") {
+        const account = await prisma.user.findUnique({ where: { email: ctx.body.email }, select: { suspendedAt: true } });
+        if (account?.suspendedAt) throw new APIError("UNAUTHORIZED", { message: "Invalid email or password." });
+      }
       if (ctx.path === "/sign-up/email") {
+        const settings = await getPlatform();
+        if (!settings.features.registration || settings.features.maintenance) throw new APIError("FORBIDDEN", { message: "Registration is currently closed." });
         const valid = registrationSchema.safeParse(ctx.body);
         if (!valid.success) throw new APIError("BAD_REQUEST", { message: valid.error.issues[0].message });
         ctx.body = { ...ctx.body, name: valid.data.name };
@@ -58,6 +79,22 @@ export const auth = betterAuth({
     }),
     after: createAuthMiddleware(async (ctx) => {
       if (!["/sign-up/email", "/sign-in/email"].includes(ctx.path) || !ctx.context.newSession || !ctx.request) return;
+      try {
+        await prisma.user.updateMany({
+          where: { id: ctx.context.newSession.user.id, OR: [{ suspendedAt: null }, { suspendedAt: { isSet: false } }] },
+          data: { lastActiveAt: new Date() },
+        });
+      } catch {
+        console.error("Account activity could not be recorded");
+      }
+      if (ctx.path === "/sign-up/email") {
+        try {
+          await getWallet(ctx.context.newSession.user.id);
+        } catch {
+          // The same idempotent operation will run when the account opens its wallet.
+          console.error("Welcome wallet could not be initialized during signup");
+        }
+      }
       const guest = readGuest(new NextRequest(ctx.request.url, { headers: ctx.request.headers }).cookies);
       if (!guest) return;
       try {

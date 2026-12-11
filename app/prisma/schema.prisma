@@ -13,10 +13,16 @@ model User {
   email    String  @unique
   password String?
 
-  image         String?
-  provider      String?
-  isVerified    Boolean  @default(false)
-  termsAccepted Boolean?
+  image                     String?
+  provider                  String?
+  isVerified                Boolean   @default(false)
+  termsAccepted             Boolean?
+  lastActiveAt              DateTime?
+  suspendedAt               DateTime?
+  analysisRestricted        Boolean?
+  rechargeRestricted        Boolean?
+  welcomeTokensAtSignup     Int?
+  welcomeExpiryDaysAtSignup Int?
 
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
@@ -29,6 +35,7 @@ model User {
   savedReports  SavedReport[]
   settings      Settings?
   notifications Notification[]
+  tokenWallet   TokenWallet?
 
   @@map("user")
 }
@@ -255,46 +262,53 @@ model Notification {
 }
 
 model GuestUsage {
-  id           String   @id @map("_id")
-  completed    Int      @default(0)
-  reserved     Int      @default(0)
-  claimVersion Int      @default(0)
-  createdAt    DateTime @default(now())
+  id              String    @id @map("_id")
+  completed       Int       @default(0)
+  windowStartedAt DateTime?
+  reserved        Int       @default(0)
+  claimVersion    Int       @default(0)
+  createdAt       DateTime  @default(now())
 
   @@map("guest_usage")
 }
 
 model AnalysisJob {
-  id              String    @id @map("_id")
-  userId          String?   @db.ObjectId
-  guestId         String?
-  videoId         String
-  maxResults      Int
-  options         String[]
-  includeReplies  Boolean
-  stage           String
-  analysisId      String?   @db.ObjectId
-  pageToken       String?
-  seenTokens      String[]
-  replyParents    String[]
-  replyToken      String?
-  collectionIssue String?
-  summaryAttempt  Int       @default(0)
-  batchOffset     Int       @default(0)
-  fetched         Int       @default(0)
-  processed       Int       @default(0)
-  classified      Int       @default(0)
-  batch           Int       @default(0)
-  batches         Int[]
-  attempt         Int       @default(0)
-  providerIssue   String?
-  error           String?
-  lease           String?
-  nextRunAt       DateTime  @default(now())
-  expiresAt       DateTime
-  finishedAt      DateTime?
-  createdAt       DateTime  @default(now())
-  updatedAt       DateTime  @updatedAt
+  id                   String    @id @map("_id")
+  userId               String?   @db.ObjectId
+  guestId              String?
+  tokenWalletId        String?   @db.ObjectId
+  tokenPurchaseId      String?
+  tokenHolds           Json?
+  configuration        Json?
+  configurationVersion Int?
+  deadlineAt           DateTime?
+  videoId              String
+  maxResults           Int
+  options              String[]
+  includeReplies       Boolean
+  stage                String
+  analysisId           String?   @db.ObjectId
+  pageToken            String?
+  seenTokens           String[]
+  replyParents         String[]
+  replyToken           String?
+  collectionIssue      String?
+  summaryAttempt       Int       @default(0)
+  batchOffset          Int       @default(0)
+  fetched              Int       @default(0)
+  processed            Int       @default(0)
+  classified           Int       @default(0)
+  batch                Int       @default(0)
+  batches              Int[]
+  attempt              Int       @default(0)
+  providerIssue        String?
+  error                String?
+  lease                String?
+  nextRunAt            DateTime  @default(now())
+  expiresAt            DateTime
+  finishedAt           DateTime?
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
 
   @@index([finishedAt, nextRunAt])
   @@index([guestId, finishedAt])
@@ -323,4 +337,227 @@ model CommentBookmark {
   @@index([userId, createdAt])
   @@index([analysisId])
   @@map("comment_bookmark")
+}
+
+enum PaymentStatus {
+  PENDING
+  SUCCESS
+  FAILED
+  CANCELLED
+  EXPIRED
+  REFUNDED
+}
+
+enum TokenTransactionType {
+  WELCOME_BONUS
+  WELCOME_EXPIRATION
+  RECHARGE
+  ANALYSIS_RESERVATION
+  ANALYSIS_DEDUCTION
+  ANALYSIS_REFUND
+  REFUND_REVERSAL
+  ADMIN_ADJUSTMENT
+}
+
+model TokenWallet {
+  id                         String   @id @map("_id") @db.ObjectId
+  userId                     String   @unique @db.ObjectId
+  user                       User     @relation(fields: [userId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  availableBalance           Int
+  reservedBalance            Int      @default(0)
+  generalAvailable           Int
+  totalFreeTokens            Int
+  totalPurchasedTokens       Int      @default(0)
+  totalConsumedTokens        Int      @default(0)
+  totalRechargeAmountInPaise BigInt   @default(0)
+  checkoutOrderId            String?
+  revision                   Int      @default(0)
+  createdAt                  DateTime @default(now())
+  updatedAt                  DateTime @updatedAt
+
+  expiringWelcome  Int?
+  welcomeExpiresAt DateTime?
+
+  @@map("token_wallet")
+}
+
+model TokenTransaction {
+  id              String               @id @map("_id")
+  userId          String               @db.ObjectId
+  walletId        String               @db.ObjectId
+  transactionType TokenTransactionType
+  tokenQuantity   Int
+  balanceBefore   Int
+  balanceAfter    Int
+  reservedBefore  Int
+  reservedAfter   Int
+  description     String
+  paymentOrderId  String?
+  analysisId      String?              @db.ObjectId
+  actorAdmin      String?
+  actorUserId     String?              @db.ObjectId
+  idempotencyKey  String               @unique
+  createdAt       DateTime             @default(now())
+
+  @@index([userId, createdAt])
+  @@index([paymentOrderId])
+  @@map("token_transaction")
+}
+
+model PaymentTransaction {
+  orderId               String        @id @map("_id")
+  userId                String        @db.ObjectId
+  requestKey            String
+  environment           String
+  cashfreeOrderId       String?
+  cashfreePaymentId     String?
+  tokenQuantity         Int
+  quote                 Json?
+  amountInPaise         Int
+  currency              String
+  paymentStatus         PaymentStatus @default(PENDING)
+  paymentMethod         String?
+  failureReason         String?
+  checkoutCustomer      Json?
+  checkoutOrigin        String
+  checkoutNotifyUrl     String?
+  expiresAt             DateTime
+  paidAt                DateTime?
+  balanceBefore         Int?
+  balanceAfter          Int?
+  availableTokens       Int           @default(0)
+  refundedAmountInPaise Int           @default(0)
+  revokedTokens         Int           @default(0)
+  lastVerifiedAt        DateTime?
+  createdAt             DateTime      @default(now())
+  updatedAt             DateTime      @updatedAt
+
+  @@unique([userId, requestKey])
+  @@index([userId, createdAt])
+  @@index([userId, availableTokens, createdAt])
+  @@index([paymentStatus, createdAt])
+  @@map("payment_transaction")
+}
+
+model CashfreeCapture {
+  id      String @id @map("_id")
+  orderId String @unique
+
+  @@map("cashfree_capture")
+}
+
+model PlatformSetting {
+  id        String   @id @map("_id")
+  data      Json
+  version   Int
+  updatedAt DateTime @updatedAt
+
+  @@map("platform_setting")
+}
+
+model PlatformVersion {
+  id        String   @id @map("_id")
+  version   Int      @unique
+  data      Json
+  actor     String
+  reason    String
+  createdAt DateTime @default(now())
+
+  @@map("platform_version")
+}
+
+model AdminSession {
+  id        String   @id @map("_id")
+  email     String
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([expiresAt])
+  @@map("admin_session")
+}
+
+model AdminAudit {
+  id        String   @id @map("_id")
+  actor     String
+  action    String
+  target    String
+  reason    String
+  before    Json?
+  after     Json?
+  status    String
+  requestId String
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([action, createdAt])
+  @@map("admin_audit")
+}
+
+model AdminBulk {
+  id                 String    @id @map("_id")
+  actor              String
+  selection          Json
+  recipients         String[]
+  quantity           Int
+  reason             String
+  processed          Int       @default(0)
+  confirmedAt        DateTime?
+  confirmedSessionId String?
+  expiresAt          DateTime
+  createdAt          DateTime  @default(now())
+
+  @@index([createdAt])
+  @@map("admin_bulk")
+}
+
+model AdminRefund {
+  id            String   @id @map("_id")
+  orderId       String
+  amountInPaise Int
+  tokenQuantity Int
+  actor         String
+  reason        String
+  status        String
+  createdAt     DateTime @default(now())
+
+  @@index([orderId, status])
+  @@map("admin_refund")
+}
+
+model Announcement {
+  id          String    @id @map("_id")
+  title       String
+  message     String
+  kind        String
+  audience    String
+  placement   String
+  userIds     String[]
+  lowBalance  Int
+  startsAt    DateTime?
+  endsAt      DateTime?
+  actionLabel String
+  actionUrl   String
+  active      Boolean
+  createdAt   DateTime  @default(now())
+
+  @@index([active, placement])
+  @@map("announcement")
+}
+
+model SupportTicket {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId      String   @db.ObjectId
+  subject     String
+  description String
+  analysisId  String?
+  orderId     String?
+  priority    String   @default("NORMAL")
+  status      String   @default("OPEN")
+  messages    Json[]
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([userId, updatedAt])
+  @@index([status, updatedAt])
+  @@map("support_ticket")
 }

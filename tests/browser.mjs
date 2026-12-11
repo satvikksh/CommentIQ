@@ -37,10 +37,19 @@ export async function startBrowser(base, binary) {
     await new Promise((resolve, reject) => { socket.addEventListener("open", resolve, { once: true }); socket.addEventListener("error", reject, { once: true }); });
     const pending = new Map();
     const exceptions = [];
+    const scriptResponses = new Map();
     let nextId = 1;
     socket.addEventListener("message", (event) => {
       const packet = JSON.parse(event.data);
       if (packet.method === "Runtime.exceptionThrown") exceptions.push(packet.params.exceptionDetails.text);
+      if (packet.method === "Fetch.requestPaused") {
+        const { request, requestId } = packet.params;
+        const body = scriptResponses.get(request.url);
+        if (body === undefined) void cdp("Fetch.continueRequest", { requestId });
+        else void cdp("Fetch.fulfillRequest", { requestId, responseCode: 200, body,
+          responseHeaders: [{ name: "Content-Type", value: "application/javascript" }],
+        });
+      }
       const callbacks = pending.get(packet.id);
       if (callbacks) {
         pending.delete(packet.id);
@@ -66,7 +75,7 @@ export async function startBrowser(base, binary) {
     const viewport = (width, height) => cdp("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: width < 500 });
     const noOverflow = async () => assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth + 1"), true);
     const setCookies = (cookies) => cdp("Network.setCookies", { cookies: [...cookies].map(([name, value]) => ({
-      name, value, url: base, path: "/", secure: name.startsWith("__Secure-") || name === "commentiq_guest", httpOnly: true,
+      name, value, url: base, path: "/", secure: name.startsWith("__Secure-") || ["commentiq_guest", "commentiq_admin"].includes(name), httpOnly: true,
     })) });
     const change = (selector, value) => evaluate("(" + ((target, next) => {
       const input = document.querySelector(target);
@@ -77,7 +86,11 @@ export async function startBrowser(base, binary) {
     const click = (selector) => evaluate("document.querySelector(" + JSON.stringify(selector) + ").click()");
     await cdp("Runtime.enable");
     await cdp("Network.enable");
-    return { cdp, click, evaluate, exceptions, change, navigate, noOverflow, setCookies, stop, text, viewport };
+    const mockScript = async (url, source) => {
+      scriptResponses.set(url, Buffer.from(source).toString("base64"));
+      await cdp("Fetch.enable", { patterns: [{ urlPattern: url }] });
+    };
+    return { cdp, click, evaluate, exceptions, change, mockScript, navigate, noOverflow, setCookies, stop, text, viewport };
   } catch (error) {
     await stop();
     throw error;
@@ -107,7 +120,7 @@ export async function guestBrowserChecks(browser, guestCookies, analysisId) {
   await browser.noOverflow();
   await browser.change('input[placeholder^="https:"]', "QaVideo1234");
   await browser.click(".hero-form button[type=submit]");
-  await browser.text("You've used your 5 free analyses");
+  await browser.text("You’ve used your 5 free analyses");
   assert.equal(await browser.evaluate("document.querySelector('dialog.modal').open"), true);
   await browser.cdp("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
   await eventually(() => browser.evaluate("!document.querySelector('dialog.modal').open"), "close quota dialog with Escape");
@@ -146,7 +159,43 @@ export async function memberBrowserChecks(browser, email, password) {
   await browser.noOverflow();
   await browser.navigate("/settings", "Default analysis options");
   await browser.noOverflow();
+  await eventually(() => browser.evaluate(`document.querySelector('button[aria-label="Sign out"]')?.disabled === false`), "sign-out button ready");
   await browser.click('button[aria-label="Sign out"]');
   await browser.text("Make sense of your");
   assert.deepEqual(browser.exceptions, []);
+}
+
+export async function adminBrowserChecks(browser, email, password) {
+  await browser.viewport(1440, 900);
+  await browser.navigate("/adminlogin", "Admin Portal");
+  await eventually(() => browser.evaluate('document.querySelector(".admin-login button[type=submit]")?.disabled === false'), "admin sign-in ready");
+  await browser.change('input[name="email"]', email);
+  await browser.change('input[name="password"]', password);
+  await browser.click('button[aria-label="Show password"]');
+  assert.equal(await browser.evaluate('document.querySelector("#admin-password").type'), "text");
+  await browser.click('button[aria-label="Hide password"]');
+  await browser.click('.admin-login button[type="submit"]');
+  await browser.text("Daily registrations");
+  await browser.noOverflow();
+  await browser.change('select[aria-label="Color theme"]', "dark");
+  await eventually(() => browser.evaluate('document.documentElement.dataset.theme === "dark"'), "admin dark theme");
+  await browser.viewport(390, 844);
+  await browser.noOverflow();
+  await browser.click('button[aria-label="Toggle administration navigation"]');
+  await browser.click('nav[aria-label="Administration"] a[href="/admin/features"]');
+  await browser.text("Platform switches");
+  await browser.noOverflow();
+  await browser.change('select[aria-label="Color theme"]', "light");
+  await eventually(() => browser.evaluate('document.documentElement.dataset.theme === "light"'), "admin light theme");
+  for (const [route, label] of Object.entries({
+    recharge: "Pricing and checkout", users: "View profile", tokens: "Bulk promotional credits", payments: "Download CSV",
+    analyses: "New analysis limits", categories: "Category definitions", "ai-settings": "Model and request settings",
+    "guest-settings": "Guest limits and report access", website: "Website content", announcements: "Create announcement",
+    support: "Support Management", reports: "Daily analyses", "audit-logs": "Download CSV", settings: "Configuration history",
+  })) {
+    await browser.navigate("/admin/" + route, label);
+    await browser.noOverflow();
+  }
+  assert.equal(browser.exceptions.length, 0, browser.exceptions.join(", "));
+  console.log("Chrome checks passed: member flow, admin sign-in, navigation, theme persistence and phone layouts across admin sections.");
 }

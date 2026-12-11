@@ -6,7 +6,9 @@ import Workbench from "@/components/layout/Workbench";
 import ResultsExplorer from "@/components/analysis/ResultsExplorer";
 import { SentimentBars } from "@/components/dashboard/ReportCharts";
 import { reportOwner } from "@/lib/auth/report-owner";
-import { getOwnedReport, reportMetrics } from "@/services/report.service";
+import { getOwnedReport, reportAccess, reportMetrics, visibleReport } from "@/services/report.service";
+import { getPlatform } from "@/services/platform";
+import type { CategoryDefinition } from "@/lib/platform-contract";
 import { prisma } from "@/lib/prisma";
 
 export const metadata: Metadata = { title: "Analysis results" };
@@ -26,12 +28,14 @@ const sections = [
 
 export default async function ResultsPage({ searchParams }: { searchParams: Promise<{ analysisId?: string }> }) {
   const { analysisId } = await searchParams;
-  const owner = await reportOwner();
-  const report = typeof analysisId === "string" ? await getOwnedReport(analysisId, owner) : null;
+  const [owner, platform] = await Promise.all([reportOwner(), getPlatform()]);
+  const persisted = typeof analysisId === "string" ? await getOwnedReport(analysisId, owner, platform) : null;
+  const access = reportAccess(platform, !persisted?.userId);
+  const report = persisted && visibleReport(persisted, access);
   if (!report) return <Workbench><div className="narrow panel stack"><h1>{analysisId ? "Analysis unavailable" : "Analysis results"}</h1>
     <p className="muted">{analysisId ? "This report may require the account or guest session that created it." : "Analyze a video or open a report from your history."}</p>
     <div className="flex flex-wrap gap-2"><Link className="button primary" href="/analyze">Analyze a video</Link>
-      {owner.userId ? <Link className="button" href="/history">History</Link> : <Link className="button" href={"/login?callbackUrl=" + encodeURIComponent("/results?analysisId=" + (analysisId ?? ""))}>Log in</Link>}
+      {owner.userId ? access.history && <Link className="button" href="/history">History</Link> : <Link className="button" href={"/login?callbackUrl=" + encodeURIComponent("/results?analysisId=" + (analysisId ?? ""))}>Log in</Link>}
     </div></div></Workbench>;
 
   const [metrics, settings] = await Promise.all([
@@ -39,7 +43,11 @@ export default async function ResultsPage({ searchParams }: { searchParams: Prom
     owner.userId ? prisma.settings.findUnique({ where: { userId: owner.userId }, select: { exportPreferences: true } }) : null,
   ]);
   const storedFormat = (settings?.exportPreferences as { format?: string } | null)?.format;
-  const preferredFormat = storedFormat && ["csv", "pdf", "json"].includes(storedFormat) ? storedFormat : undefined;
+  const formats = access.export ? (["csv", "pdf", "json", "xlsx"] as const).filter((format) => platform.features[format === "xlsx" ? "excel" : format]) : [];
+  const preferredFormat = formats.find((format) => format === storedFormat) ?? formats[0];
+  const originalDefinitions = (report.requestOptions as { categories?: CategoryDefinition[] } | null)?.categories ?? [];
+  const categories = [...new Map([...originalDefinitions, ...platform.categories].map((category) => [category.id, category])).values()]
+    .filter((category) => (category.active && !category.archived) || metrics.categoryCounts.some((row) => row.name === category.id)).sort((a, b) => a.order - b.order);
   const metadata = (report.aiMetadata ?? {}) as Record<string, unknown>;
   const video = { ...report.video, ...report.videoSnapshot as Snapshot | null };
   const unclassified = metrics.fetched - metrics.classified;
@@ -47,7 +55,8 @@ export default async function ResultsPage({ searchParams }: { searchParams: Prom
   const sentimentTotal = Object.values(metrics.sentimentCounts).reduce((a, b) => a + b, 0);
   const totals = [
     ["Views", video.views], ["Likes", video.likes], ["YouTube comments", video.comments],
-    ["Fetched", metrics.fetched], ["Classified", metrics.classified], ["Coverage", coverage + "%"],
+    ["Fetched", metrics.fetched],
+    ...(access.categories || access.sentiment ? [["Classified", metrics.classified], ["Coverage", coverage + "%"]] as const : []),
   ] as const;
   const external = "https://www.youtube.com/watch?v=" + encodeURIComponent(report.video.youtubeId);
 
@@ -69,10 +78,10 @@ export default async function ResultsPage({ searchParams }: { searchParams: Prom
       </div>
       <div className="stats-grid">{totals.map(([label, value]) => <div key={label} className="stat-box"><div className="stat-value">{value?.toLocaleString() ?? "—"}</div><p className="meta-line">{label}</p></div>)}</div>
       {typeof metadata.collectionIssue === "string" && <p className="notice danger">Comment collection ended early. {metadata.collectionIssue}</p>}
-      {unclassified > 0 && <p className="notice">{unclassified.toLocaleString()} {unclassified === 1 ? "comment is" : "comments are"} missing a category or sentiment. All fetched comments are available below. {typeof metadata.classificationIssue === "string" ? metadata.classificationIssue : ""}</p>}
+      {(access.categories || access.sentiment) && unclassified > 0 && <p className="notice">{unclassified.toLocaleString()} {unclassified === 1 ? "comment is" : "comments are"} missing a category or sentiment. All fetched comments are available below. {typeof metadata.classificationIssue === "string" ? metadata.classificationIssue : ""}</p>}
     </section>
-    <div className="report-grid">
-      <section className="panel stack">
+    {(access.summary || access.sentiment) && <div className="report-grid">
+      {access.summary && <section className="panel stack">
         <div className="flex items-center justify-between flex-wrap gap-2"><h2>AI summary</h2>{report.overallSentiment && <span className={"pill " + report.overallSentiment.toLowerCase()}>{report.overallSentiment} audience sentiment</span>}</div>
         <p className="comment-text">{report.summary ?? "An AI summary is currently unavailable for this report."}</p>
         {typeof metadata.summarySampleSize === "number" && <p className="meta-line">Generated from classification totals and {metadata.summarySampleSize} sampled comments.</p>}
@@ -84,18 +93,18 @@ export default async function ResultsPage({ searchParams }: { searchParams: Prom
             {items.map((item, index) => <li key={index}>{item}</li>)}
           </ul></details>;
         })}
-      </section>
-      <section className="panel stack">
+      </section>}
+      {access.sentiment && <section className="panel stack">
         <h2>Sentiment</h2><SentimentBars counts={metrics.sentimentCounts} />
         <dl className="stack gap-2">{Object.entries(metrics.sentimentCounts).map(([label, value]) => <div key={label} className="list-row">
           <dt className={"pill " + label.toLowerCase()}>{label}</dt><dd className="meta-line">{value.toLocaleString()} · {sentimentTotal ? Math.round(value * 1000 / sentimentTotal) / 10 : 0}%</dd>
         </div>)}
           {metrics.fetched > sentimentTotal && <div className="list-row"><dt className="pill">Unclassified sentiment</dt><dd className="meta-line">{metrics.fetched - sentimentTotal}</dd></div>}
         </dl>
-      </section>
-    </div>
+      </section>}
+    </div>}
     <ResultsExplorer id={report.id} videoId={report.video.youtubeId} signedIn={Boolean(owner.userId)}
-      categoryCounts={metrics.categoryCounts} classified={metrics.classified} uncategorized={metrics.uncategorized}
+      categoryCounts={access.categories ? metrics.categoryCounts : []} definitions={access.categories ? categories : []} access={access} formats={formats} classified={metrics.classified} uncategorized={metrics.uncategorized}
       summary={report.summary} saved={report.isBookmarked} preferredFormat={preferredFormat} />
   </div></Workbench>;
 }

@@ -1,6 +1,10 @@
 import Link from "next/link";
 import { ArrowRight, BarChart3, Bookmark, Download, ListFilter, MessageSquareText, UsersRound, Video } from "lucide-react";
 import Navbar from "@/components/layout/Navbar";
+import { activeAnnouncements, getPlatform } from "@/services/platform";
+import { getServerUser } from "@/lib/auth/server";
+import { getWallet } from "@/services/token-wallet";
+import Announcements from "@/components/layout/Announcements";
 import Footer from "@/components/layout/Footer";
 import AnalysisForm from "@/components/analysis/AnalysisForm";
 import { getInitialTheme } from "@/lib/server-theme";
@@ -27,16 +31,22 @@ const faq = [
 ];
 
 export default async function Home() {
-  const theme = await getInitialTheme();
+  const [theme, settings, user] = await Promise.all([getInitialTheme(), getPlatform(), getServerUser()]);
+  const { website, guest } = settings;
+  const announcements = await activeAnnouncements("home", user?.id, user ? (await getWallet(user.id)).availableBalance : undefined);
+  const questions = website.faq.length ? website.faq.map(({ question, answer }) => [question, answer]) :
+    faq.map(([question, answer], index) => [question, index !== 0 ? answer : settings.features.guest ?
+      "Guests can complete " + guest.attempts + " free analyses. Sign in to save analyses to your account." : "Sign in to start an analysis."]);
   return <>
-    <Navbar theme={theme} />
+    <Navbar theme={theme} registration={settings.features.registration} name={website.name} />
     <main id="main">
+      {!!announcements.length && <div className="site-width mt-4"><Announcements rows={announcements} /></div>}
       <section className="site-width hero-grid">
         <div className="stack hero-copy">
           <span className="kicker">YouTube comment analysis</span>
-          <h1>Make sense of your <span className="accent-text">comment section.</span></h1>
-          <p className="leading-copy">Find the questions, feedback, and ideas buried in a YouTube video’s comments. See the patterns and read the comments behind them.</p>
-          <AnalysisForm compact />
+          <h1>{website.hero || <>Make sense of your <span className="accent-text">comment section.</span></>}</h1>
+          <p className="leading-copy">{website.subtitle || "Find the questions, feedback, and ideas buried in a YouTube video’s comments. See the patterns and read the comments behind them."}</p>
+          <AnalysisForm compact cta={website.cta} />
         </div>
         <div className="preview-viz" aria-label="Analysis dashboard preview">
           <div className="preview-card">
@@ -72,10 +82,10 @@ export default async function Home() {
       <section className="section-band" id="faq">
         <div className="faq section-inner">
           <h2 className="mb-4">Frequently asked questions</h2>
-          {faq.map(([question, answer]) => <details key={question}><summary>{question}</summary><p>{answer}</p></details>)}
+          {questions.map(([question, answer]) => <details key={question}><summary>{question}</summary><p>{answer}</p></details>)}
         </div>
       </section>
-      <section className="site-width section-inner cta-strip"><h2>Explore your next video</h2><Link className="button primary" href="/analyze">Analyze a video <ArrowRight size={16} /></Link></section>
+      <section className="site-width section-inner cta-strip"><h2>Explore your next video</h2><Link className="button primary" href="/analyze">{website.cta || "Analyze a video"} <ArrowRight size={16} /></Link></section>
     </main>
     <Footer />
   </>;

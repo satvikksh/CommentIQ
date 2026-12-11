@@ -1,3 +1,5 @@
+export const DEFAULT_GUEST_ATTEMPTS = 5;
+
 export const categories = [
   "positive", "negative", "neutral", "questions", "suggestions", "feedback", "spam",
   "toxic", "funny", "requests", "other", "bug_reports", "feature_requests",

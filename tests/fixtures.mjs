@@ -7,6 +7,8 @@ export const repliesId = "QaReply1234";
 const stamp = "2026-01-01T08:00:00.000Z";
 
 export const mail = [];
+export const cashfreeOrders = new Map();
+let lostCreateResponse = false;
 export const modelsUsed = new Set();
 export let classificationRequests = 0;
 export function startFixtures(port) {
@@ -65,6 +67,41 @@ export function startFixtures(port) {
     let input = "";
     for await (const chunk of req) input += chunk;
     const payload = JSON.parse(input || "{}");
+    if (url.pathname.startsWith("/cashfree/pg/orders")) {
+      if (req.headers["x-client-id"] !== "fixture-cashfree-app" || req.headers["x-client-secret"] !== "fixture-cashfree-secret" ||
+        req.headers["x-api-version"] !== "2026-01-01") return send({}, 401);
+      const [, , , , id, resource] = url.pathname.split("/");
+      if (req.method === "POST" && !id) {
+        if (req.headers["x-idempotency-key"] !== payload.order_id.slice(3)) return send({}, 422);
+        const existing = cashfreeOrders.get(payload.order_id);
+        if (existing) {
+          existing.createCount++;
+          return send(existing.order);
+        }
+        const order = { ...payload, cf_order_id: "cf-" + payload.order_id, order_status: "ACTIVE", payment_session_id: "session-" + payload.order_id };
+        cashfreeOrders.set(payload.order_id, { order, input: payload, payments: [], refunds: [], createCount: 1 });
+        if (!lostCreateResponse && payload.order_amount === 50) {
+          lostCreateResponse = true;
+          return send({}, 503);
+        }
+        return send(order);
+      }
+      const found = cashfreeOrders.get(id);
+      if (!found) return send({}, 404);
+      if (resource === "refunds" && req.method === "POST") {
+        const key = req.headers["x-idempotency-key"];
+        if (!key || payload.refund_id !== "ci" + key.replaceAll("-", "")) return send({}, 422);
+        const prior = found.refunds.find((refund) => refund.refund_id === payload.refund_id);
+        if (prior) return send(prior);
+        const payment = found.payments.find((item) => item.payment_status === "SUCCESS");
+        if (!payment) return send({}, 409);
+        const refund = { order_id: id, cf_payment_id: payment.cf_payment_id, cf_refund_id: "test-refund-" + key, refund_id: payload.refund_id,
+          refund_amount: payload.refund_amount, refund_currency: "INR", refund_status: "SUCCESS" };
+        found.refunds.push(refund);
+        return send(refund);
+      }
+      return send(resource === "payments" ? found.payments : resource === "refunds" ? found.refunds : found.order);
+    }
     if (url.pathname === "/mail") {
       mail.push(payload);
       return send({ accepted: true });
@@ -74,6 +111,7 @@ export function startFixtures(port) {
       if (!["qa/free", "qa/fallback"].includes(payload.model) || payload.provider.max_price.completion !== 0) return send({}, 400);
       const data = JSON.parse(payload.messages[1].content);
       const completion = (content) => send({ choices: [{ finish_reason: "stop", message: { content } }] });
+      if (data === "Connection check") return completion(JSON.stringify({ ok: true }));
       if (!data.comments) return completion(JSON.stringify({
         summary: "Viewers asked about automation.", trendingTopics: ["Automation"], praise: [], complaints: [],
         questions: ["What about automation?"], suggestions: [], featureRequests: [], bugReports: [],
@@ -83,8 +121,9 @@ export function startFixtures(port) {
       if (firstLimit) { firstLimit = false; res.setHeader("Retry-After", "1"); return send({}, 429); }
       if (firstInvalid) { firstInvalid = false; return completion("{bad json"); }
       if (firstReasoning && classificationRequests >= 5) { firstReasoning = false; return send({ choices: [{ finish_reason: "stop", message: { content: null, reasoning: "No final response" } }] }); }
+      const configured = payload.response_format?.json_schema?.schema?.properties?.classifications?.items?.properties?.category?.enum ?? [];
       const rows = data.comments.filter(({ id }) => id !== partialId + "_0").map(({ id }) => ({
-        id, category: id.endsWith("_1") ? "requests" : "questions",
+        id, category: configured.includes("technical-review") ? "technical-review" : id.endsWith("_1") ? "requests" : "questions",
         sentiment: id.endsWith("_1") ? "Positive" : "Negative",
         tags: ["automation"], language: data.language ? "en" : "",
       }));

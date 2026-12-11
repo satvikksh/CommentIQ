@@ -55,13 +55,73 @@ db.runCommand({
 
 [MongoDB TTL index documentation](https://www.mongodb.com/docs/manual/core/index-ttl/)
 
+## Cashfree billing
+
+By default, a new completed analysis costs one token, new accounts receive 100 welcome tokens, and guests can complete five analyses. Administrators can change these rules in the [admin portal](docs/admin.md). Purchased tokens have no expiry.
+
+| Package | Tokens | Price |
+| --- | ---: | ---: |
+| Starter | 200 | ₹50 |
+| Standard | 500 | ₹125 |
+| Professional | 1,000 | ₹250 |
+| Custom | Whole tokens within configured bounds | ₹0.25 per token |
+
+### Configuration
+
+Use the deployment environment or `.env.local`. Store Cashfree credentials on the server.
+
+| Variable | Value |
+| --- | --- |
+| `CASHFREE_APP_ID` | Payment Gateway App ID for the selected Cashfree environment |
+| `CASHFREE_SECRET_KEY` | Payment Gateway secret key for that environment. The server also uses it to authenticate webhooks |
+| `CASHFREE_ENV` | `sandbox` by default. Use `production` only with live credentials after sandbox verification |
+| `CASHFREE_API_VERSION` | Defaults to `2026-01-01`. The integration also accepts `2025-01-01` |
+| `NEXT_PUBLIC_APP_URL` | Site origin used for payment returns. The local default is `http://localhost:3001`. Use the public HTTPS site origin in production |
+| `CASHFREE_WEBHOOK_URL` | Optional public HTTPS URL for Cashfree notifications. For an HTTPS application origin, defaults to `/api/payments/webhook` on that origin |
+| `RECHARGE_MIN_TOKENS` and `RECHARGE_MAX_TOKENS` | Initial defaults of 4 and 100,000 before an administrator saves platform settings |
+| `CASHFREE_MIN_AMOUNT_PAISE` and `CASHFREE_MAX_AMOUNT_PAISE` | Defaults are 100 and 2,500,000. Set the merchant-specific bounds for your enabled Cashfree modes. The INR minimum is ₹1 |
+
+Keep the Better Auth origin aligned with the actual browser host when testing through a temporary HTTPS hostname. The checkout captures a customer mobile number for Cashfree. The app clears the customer fields used for order retries when it reconciles order creation or closure. Payment instrument data stays on the Cashfree checkout.
+
+### Database rollout
+
+Follow the [MongoDB migration](#mongodb-migration) commands on a staging copy first. The billing schema creates `token_wallet`, `token_transaction`, `payment_transaction`, and `cashfree_capture` and adds two optional reservation fields to analysis jobs. It leaves existing users, analyses, and guest counters in place.
+
+Wallet creation and the welcome entry commit together. Existing accounts are migrated on their first wallet access, using the same operation as signup. The unique wallet and welcome-ledger keys prevent a second grant. Jobs started before rollout and jobs transferred from a guest session settle under the original rules.
+
+Each paid job holds the configured number of tokens atomically with enqueueing. A completed analysis settles that hold, while an incomplete, failed, cancelled, or expired analysis releases it. Cached reports and idempotent replays incur no extra deduction. Unstarted or abandoned reservations expire through the existing journaled worker or when that account next checks its balance or starts an analysis.
+
+### Merchant Dashboard and sandbox
+
+1. In the Cashfree Merchant Dashboard, switch to Sandbox and generate Payment Gateway keys. Enter the matching keys in the server environment. Enable the payment methods you intend to test and configure the merchant to absorb any Cashfree charges so the customer pays the listed INR amount.
+2. Allowlist the browser return domain and use a publicly reachable HTTPS staging host or tunnel for the callback. In **Developers → Webhooks**, register `https://YOUR_HOST/api/payments/webhook` and select payment success, failed, user-dropped, refund, and automatic refund notifications available for the account. Confirm delivery in Cashfree’s webhook logs. [Hosted checkout](https://www.cashfree.com/docs/payments/online/web/redirect) · [Webhook configuration](https://www.cashfree.com/docs/payments/online/webhooks/overview)
+3. Open `/recharge` as a signed-in user. Check the displayed price, enter a mobile number, and complete a successful sandbox payment using Cashfree’s test data. Confirm the provider order ID, amount, wallet increment, and ledger entry. Reload, replay the notification in the sandbox dashboard, and confirm the credit appears only once. [Cashfree sandbox test data](https://www.cashfree.com/docs/payments/online/resources/sandbox-environment)
+4. Repeat with a declined or cancelled attempt, an expired order, and a refund. Confirm that an unpaid attempt grants zero tokens, that pending checkout can reopen its existing order, and that a successful refund reverses only eligible unused tokens from that purchase.
+5. After a successful end-to-end sandbox run, activate the production merchant account, approve the production domain, configure live webhooks, set the HTTPS origins and matching production credentials, then set `CASHFREE_ENV=production`. Keep sandbox and live orders in separate databases or deployments. [Cashfree domain allowlisting](https://www.cashfree.com/docs/payments/online/go-live/whitelist)
+
+### Billing verification
+
+The integration suite uses a loopback Cashfree provider fixture and a disposable MongoDB replica set. With the optional Chrome run, it also substitutes the checkout script to verify that CommentIQ supplies the correct session, sandbox mode, and return flow. This suite can verify application behavior and database invariants before a merchant account is available. Live sandbox checkout and webhook delivery must also pass with merchant credentials before production activation.
+
+### Reconciliation, refunds, and administration
+
+The app calculates the order price in integer paise and persists it before calling Cashfree. Retries reuse the merchant order ID and Cashfree idempotency key. One active checkout per wallet prevents separate open charges from repeated clicks. If Cashfree is still processing the order, the customer can resume it or wait for it to expire. The default checkout lifetime is 30 minutes.
+
+The result page polls at most seven times per check. A verified webhook or a manual check can reconcile the order later. The webhook authenticates the exact raw request bytes and timestamp. Both the webhook and the result page confirm the order owner, captured payment, currency, and exact amount through Cashfree before an atomic wallet credit. The Cashfree payment identity and the ledger entry are unique. [Create Order API](https://www.cashfree.com/docs/api-reference/payments/latest/orders/create-order) · [Webhook signatures](https://www.cashfree.com/docs/payments/online/webhooks/signature-verification)
+
+Customers can open a support ticket with their order ID. Administrators can verify orders and request eligible refunds through Cashfree from Payment Management. Refunds apply to unused tokens from the original order in proportion to its saved amount. When Cashfree confirms a refund, a token held by an analysis can be recovered if the reservation is subsequently released. The order detail shows any unrecovered quantity.
+
+## Administration
+
+Use [the admin setup and database rollout guide](docs/admin.md) to configure `/adminlogin`. The dashboard manages settings, accounts, analysis, recharge, support and audit history. Member-facing payment details are available under `/recharge/history`.
+
 ## How reports and quota work
 
 - Guests receive a signed HTTP-only browser cookie. MongoDB stores the counter and reservations. An atomic transaction reserves a slot and creates the idempotent job. An analysis consumes a slot only when collection has finished and every fetched comment has a valid category and sentiment. Failed jobs and incomplete classifications release it. A separate summary failure leaves the classified report available.
 - Signing up or logging in transfers eligible guest reports and active jobs to that account. Subsequent analyses are saved to its private history and subject to service rate limits. Signing out preserves the browser’s guest quota. Saved-report links open for the owning account.
-- Each YouTube page and AI batch is checkpointed. The processing page advances and polls the job. Run `npm run worker` alongside the app to keep progressing jobs when the browser closes. Multiple clients can poll safely because a lease protects each step. Interrupted steps can resume when their lease expires. Idle jobs expire after 24 hours and release guest reservations.
+- Each YouTube page and AI batch is checkpointed. The processing page advances and polls the job. Run `npm run worker` alongside the app to keep progressing jobs when the browser closes. Multiple clients can poll safely because a lease protects each step. Interrupted steps can resume when their lease expires. Jobs time out after the configured period, which defaults to 24 hours, and release eligible reservations.
 - YouTube metadata and comments retain separate public, fetched, and classified counts. The reply option includes publicly available replies within the same selected comment limit. OpenRouter receives comment IDs and text, with classifications validated and joined by ID. One primary category and independent sentiment are recorded per classified comment. Remaining rows stay available under Unclassified.
-- Counts come from the database. Summaries use classification totals and a bounded sample grouped by category. The explorer uses database pagination, independent filters, search by text or author, and stable sorting. CSV and JSON preserve multilingual text. CSV output prefixes spreadsheet-formula cells. PDF uses the configured font’s character coverage.
+- Counts come from the database. Summaries use classification totals and a bounded sample grouped by category. The explorer uses database pagination, independent filters, search by text or author, and stable sorting. CSV, Excel and JSON preserve multilingual text. CSV output prefixes spreadsheet-formula cells. PDF uses the configured font’s character coverage.
 
 ## Verification
 
@@ -99,7 +159,7 @@ The supplied YouTube key returned HTTP 200 for live video metadata and a page of
 
 Guest cookies identify a browser session. Clearing them or using another device creates a separate guest session. PDF Unicode display depends on font support. Report-ready notifications currently appear in the app. The existing email notifications preference is stored for deployments that add email delivery.
 
-## File inventory
+## Original rebuild file inventory
 
 The removed files were superseded by the rebuilt analysis, navigation, and dashboard flows, or were empty scaffolding.
 
@@ -272,5 +332,64 @@ The removed files were superseded by the rebuilt analysis, navigation, and dashb
 - `app/types/comment.ts`
 - `app/types/youtube.ts`
 - `middleware.ts`
+
+</details>
+
+## Billing file inventory
+
+Local configuration also updates the ignored `.env.local` file with empty credential fields and sandbox defaults.
+
+<details>
+<summary>Modified repository files (17)</summary>
+
+- `README.md`
+- `app/api/analyze/route.ts`
+- `app/components/analysis/AnalysisForm.tsx`
+- `app/components/analysis/ProgressView.tsx`
+- `app/components/layout/Navbar.tsx`
+- `app/components/layout/Workbench.tsx`
+- `app/components/layout/Workspace.tsx`
+- `app/dashboard/page.tsx`
+- `app/globals.css`
+- `app/lib/auth/auth.ts`
+- `app/lib/request-policy.ts`
+- `app/prisma/schema.prisma`
+- `app/services/analysis-job.ts`
+- `proxy.ts`
+- `tests/browser.mjs`
+- `tests/fixtures.mjs`
+- `tests/integration.mjs`
+
+</details>
+
+<details>
+<summary>New repository files (26)</summary>
+
+- `app/admin/billing/page.tsx`
+- `app/api/admin/billing/route.ts`
+- `app/api/payments/create-order/route.ts`
+- `app/api/payments/history/route.ts`
+- `app/api/payments/verify/route.ts`
+- `app/api/payments/webhook/route.ts`
+- `app/api/tokens/balance/route.ts`
+- `app/api/tokens/history/route.ts`
+- `app/api/tokens/packages/route.ts`
+- `app/components/billing/AdminActions.tsx`
+- `app/components/billing/BillingHistory.tsx`
+- `app/components/billing/Checkout.tsx`
+- `app/components/billing/PaymentResult.tsx`
+- `app/components/billing/Wallet.tsx`
+- `app/lib/billing-contract.ts`
+- `app/lib/billing-error.ts`
+- `app/lib/billing-http.ts`
+- `app/lib/cashfree.ts`
+- `app/recharge/history/page.tsx`
+- `app/recharge/page.tsx`
+- `app/recharge/result/page.tsx`
+- `app/services/billing-history.ts`
+- `app/services/cashfree-payments.ts`
+- `app/services/token-wallet.ts`
+- `tests/billing.mjs`
+- `tests/cashfree-fetch.mjs`
 
 </details>

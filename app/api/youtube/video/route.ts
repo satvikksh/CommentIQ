@@ -1,3 +1,4 @@
+import { getPlatform } from "@/services/platform";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { extractVideoId } from "@/lib/youtube/extractVideoId";
@@ -15,7 +16,11 @@ export async function POST(req: NextRequest) {
   const id = parsed.success ? extractVideoId(parsed.data.url ?? parsed.data.videoId ?? "") : null;
   if (!id) return NextResponse.json({ success: false, error: "Enter a supported YouTube URL or video ID." }, { status: 400 });
   try {
-    const owner = (await getSessionUser(req))?.id ?? readGuest(req.cookies)?.id ?? requestIp(req) ?? "anonymous";
+    const [settings, user] = await Promise.all([getPlatform(), getSessionUser(req)]);
+    if (settings.features.maintenance || !settings.features.analysis || user?.analysisRestricted || (!user && !settings.features.guest)) {
+      return NextResponse.json({ success: false, error: "Video preview is currently unavailable." }, { status: 403 });
+    }
+    const owner = user?.id ?? readGuest(req.cookies)?.id ?? requestIp(req) ?? "anonymous";
     if (!await rateAllowed("video-preview", owner, 30, 600)) return NextResponse.json({
       success: false, error: "Too many video previews. Try again shortly.",
     }, { status: 429 });

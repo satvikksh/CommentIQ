@@ -5,6 +5,7 @@ interface VideoItem {
   id: string;
   snippet: {
     title: string;
+    liveBroadcastContent?: string;
     description?: string;
     channelTitle: string;
     channelId: string;
@@ -31,7 +32,7 @@ export async function getVideo(videoId: string) {
   return {
     id: video.id, title, description: description ?? null, channelTitle, channelId, publishedAt,
     thumbnail: thumbnails.high?.url ?? thumbnails.medium?.url ?? thumbnails.default?.url ?? null,
-    duration: video.contentDetails.duration,
+    duration: video.contentDetails.duration, live: video.snippet.liveBroadcastContent ?? "none",
     views: metric(video.statistics.viewCount),
     likes: metric(video.statistics.likeCount),
     comments: metric(video.statistics.commentCount),

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Prisma, type AnalysisJob } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { stableId, retryDatabase } from "@/lib/request-policy";
-import { ANONYMOUS_ANALYSIS_LIMIT, type readGuest } from "@/lib/anonymousUsage";
+import { type readGuest } from "@/lib/anonymousUsage";
 import { getVideo } from "@/lib/youtube/getVideo";
 import { getCommentPage } from "@/lib/youtube/getComments";
 import { YouTubeRequestError } from "@/lib/youtube/errors";
@@ -10,8 +10,13 @@ import { ensureVideoRecord } from "./youtube.service";
 import { analyzeComments, planCommentBatches, summarizeComments } from "@/lib/ai/analyzeComments";
 import { getAvailableModels } from "@/lib/openrouter/chat";
 import { getOpenRouterConfig, OpenRouterError } from "@/lib/openrouter/client";
-import { categories, sentiments, type JobProgress } from "@/lib/analysis-contract";
+import { sentiments, type JobProgress } from "@/lib/analysis-contract";
+import { lockWallet, reserveAnalysisToken, settleAnalysisToken } from "./token-wallet";
 
+import { assertFeature, assertOperational, getPlatformRecord, getPlatform } from "./platform";
+import { platformDefaults, type Platform } from "@/lib/platform-contract";
+
+const configuration = (job: AnalysisJob) => job.configuration ? job.configuration as Platform : platformDefaults();
 const day = 86_400_000;
 type Guest = NonNullable<ReturnType<typeof readGuest>>;
 type Owner = { userId: string; guest?: never } | { userId?: never; guest: Guest };
@@ -40,93 +45,147 @@ export function jobProgress(job: AnalysisJob): JobProgress {
   };
 }
 
-async function expireJobs(where: Prisma.AnalysisJobWhereInput) {
+export async function expireJobs(where: Prisma.AnalysisJobWhereInput) {
   const now = new Date();
   const expired = await prisma.analysisJob.findMany({
-    where: { ...where, finishedAt: null, expiresAt: { lte: now }, nextRunAt: { lte: now } },
+    where: { ...where, finishedAt: null, OR: [{ expiresAt: { lte: now } }, { deadlineAt: { lte: now } }], nextRunAt: { lte: now } },
     take: 30,
   });
   for (const job of expired) {
     await retryDatabase(() => prisma.$transaction(async (tx) => {
       const claimed = await tx.analysisJob.updateMany({
-        where: { id: job.id, finishedAt: null, nextRunAt: { lte: now }, expiresAt: { lte: now } },
-        data: { stage: "failed", finishedAt: now, error: "This analysis expired after 24 hours of inactivity. Start a new analysis." },
+        where: { id: job.id, finishedAt: null, nextRunAt: { lte: now }, OR: [{ expiresAt: { lte: now } }, { deadlineAt: { lte: now } }] },
+        data: { stage: "failed", finishedAt: now, error: "This analysis timed out. Start a new analysis." },
       });
       if (!claimed.count) return;
-      if (job.guestId) await tx.guestUsage.update({ where: { id: job.guestId }, data: { reserved: { decrement: 1 } } });
-      if (job.analysisId) await tx.analysis.update({ where: { id: job.analysisId }, data: { status: "failed" } });
+      const current = await tx.analysisJob.findUniqueOrThrow({ where: { id: job.id } });
+      await releaseAnalysisResources(tx, current);
     }));
   }
 }
 
-export async function guestUsage(guest: Guest) {
+async function releaseAnalysisResources(tx: Transaction, job: AnalysisJob) {
+  if (job.guestId) await tx.guestUsage.update({ where: { id: job.guestId }, data: { reserved: { decrement: 1 } } });
+  await settleAnalysisToken(tx, job, false);
+  if (job.analysisId) await tx.analysis.update({ where: { id: job.analysisId }, data: { status: "failed" } });
+}
+
+export async function cancelAnalysis(id: string, owner: Owner) {
+  return retryDatabase(() => prisma.$transaction(async (tx) => {
+    const where = { id, ...jobOwner(owner) };
+    const cancelled = await tx.analysisJob.updateMany({
+      where: { ...where, finishedAt: null },
+      data: { stage: "failed", finishedAt: new Date(), lease: null, error: "Analysis cancelled." },
+    });
+    const job = await tx.analysisJob.findFirst({ where });
+    if (cancelled.count && job) await releaseAnalysisResources(tx, job);
+    return job;
+  }));
+}
+
+function resetDue(usage: { windowStartedAt: Date | null; createdAt: Date; reserved: number }, days: number, reserved = 0) {
+  return days > 0 && usage.reserved === reserved && Date.now() - (usage.windowStartedAt ?? usage.createdAt).getTime() >= days * day;
+}
+
+export async function guestUsage(guest: Guest, settings?: Platform) {
+  settings ??= await getPlatform();
   await expireJobs({ guestId: guest.id });
   const stored = await prisma.guestUsage.findUnique({ where: { id: guest.id } });
-  return {
-    remaining: Math.max(0, ANONYMOUS_ANALYSIS_LIMIT - (stored?.completed ?? guest.legacyCount)),
-    reserved: stored?.reserved ?? 0,
-  };
+  const completed = stored && resetDue(stored, settings.guest.resetDays) ? 0 : stored?.completed ?? guest.legacyCount;
+  return { remaining: Math.max(0, settings.guest.attempts - completed), reserved: stored?.reserved ?? 0 };
 }
 
 export async function enqueueAnalysis(owner: Owner, request: {
   key: string;
   videoId: string;
-  maxResults: number;
+  maxResults?: number;
   options: string[];
   includeReplies: boolean;
+  videoKind?: string;
 }) {
   await expireJobs(jobOwner(owner));
   return retryDatabase(() => prisma.$transaction(async (tx) => {
     const existing = await tx.analysisJob.findUnique({ where: { id: request.key } });
     if (existing) {
       const owned = owner.guest ? !existing.userId && owner.guest.id === existing.guestId : owner.userId === existing.userId;
-      if (!owned || existing.videoId !== request.videoId || existing.maxResults !== request.maxResults ||
+      if (!owned || existing.videoId !== request.videoId || (request.maxResults !== undefined && existing.maxResults !== request.maxResults) ||
           existing.includeReplies !== request.includeReplies || JSON.stringify(existing.options) !== JSON.stringify(request.options)) {
         throw new AnalysisProblem("This request key is already in use.", 409);
       }
       return existing;
     }
 
+    const { settings, version } = await getPlatformRecord(tx);
+    assertOperational(settings);
+    assertFeature(settings, "analysis");
+    if (owner.guest && !settings.features.guest) throw new AnalysisProblem("Sign in to analyze a video.", 403, "GUEST_DISABLED");
+    const maximum = owner.guest ? Math.min(settings.analysis.max, settings.guest.maxComments) : settings.analysis.max;
+    const minimum = Math.min(settings.analysis.min, maximum);
+    const limit = request.maxResults ?? Math.min(settings.analysis.default, maximum);
+    if (limit < minimum || limit > maximum) throw new AnalysisProblem("Choose a comment limit from " + minimum + " to " + maximum + ".", 400);
+    if (request.includeReplies && !settings.analysis.replies) throw new AnalysisProblem("Reply analysis is currently disabled.", 403);
+    if (request.videoKind === "shorts" && !settings.analysis.shorts) throw new AnalysisProblem("Shorts analysis is currently disabled.", 403);
+    if (request.videoKind === "live" && !settings.analysis.live) throw new AnalysisProblem("Live video analysis is currently disabled.", 403);
+    const wallet = owner.userId ? await lockWallet(tx, owner.userId) : undefined;
     if (owner.userId) {
+      const account = await tx.user.findUnique({ where: { id: owner.userId }, select: { suspendedAt: true, analysisRestricted: true } });
+      if (!account || account.suspendedAt || account.analysisRestricted) throw new AnalysisProblem("Analysis is restricted for this account.", 403);
       const recent = await tx.analysis.findMany({
         where: {
           userId: owner.userId, status: "completed", video: { youtubeId: request.videoId },
-          requestedLimit: request.maxResults, createdAt: { gte: new Date(Date.now() - day) },
+          requestedLimit: limit, createdAt: { gte: new Date(Date.now() - day) },
         },
         orderBy: { createdAt: "desc" },
         select: { id: true, totalComments: true, classifiedCount: true, requestOptions: true },
       });
       const cached = recent.find((report) => {
-        const options = report.requestOptions as { options?: string[]; includeReplies?: boolean } | null;
-        return options?.includeReplies === request.includeReplies && JSON.stringify(options.options) === JSON.stringify(request.options);
+        const options = report.requestOptions as { options?: string[]; includeReplies?: boolean; version?: number } | null;
+        return (options?.version ?? 0) === version && options?.includeReplies === request.includeReplies && JSON.stringify(options.options) === JSON.stringify(request.options);
       });
       if (cached) return tx.analysisJob.create({
         data: {
           id: request.key, userId: owner.userId, videoId: request.videoId, options: request.options,
-          maxResults: request.maxResults, includeReplies: request.includeReplies, stage: "completed", analysisId: cached.id,
+          maxResults: limit, includeReplies: request.includeReplies, stage: "completed", analysisId: cached.id,
           fetched: cached.totalComments, processed: cached.totalComments, classified: cached.classifiedCount ?? 0,
           seenTokens: [], replyParents: [], batches: [], expiresAt: new Date(Date.now() + day), finishedAt: new Date(),
         },
       });
     }
 
+    if (owner.userId) {
+      const now = new Date();
+      const period = (monthly: boolean) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), monthly ? 1 : now.getUTCDate()));
+      const rules = settings.analysis;
+      const counts = await Promise.all([
+        tx.analysisJob.count({ where: { userId: owner.userId, finishedAt: null } }),
+        rules.daily ? tx.analysisJob.count({ where: { userId: owner.userId, createdAt: { gte: period(false) } } }) : 0,
+        rules.monthly ? tx.analysisJob.count({ where: { userId: owner.userId, createdAt: { gte: period(true) } } }) : 0,
+      ]);
+      if (counts[0] >= rules.concurrent || (rules.daily && counts[1] >= rules.daily) || (rules.monthly && counts[2] >= rules.monthly)) {
+        throw new AnalysisProblem("The account has reached its analysis limit.", 429);
+      }
+    }
     if (owner.guest) {
       const { id, legacyCount } = owner.guest;
-      // All reservations for this guest write the same document inside the transaction.
-      const usage = await tx.guestUsage.upsert({
-        where: { id }, update: { reserved: { increment: 1 } }, create: { id, reserved: 1, completed: legacyCount },
+      let usage = await tx.guestUsage.upsert({
+        where: { id }, update: { reserved: { increment: 1 } }, create: { id, reserved: 1, completed: legacyCount, windowStartedAt: new Date() },
       });
-      if (usage.completed >= ANONYMOUS_ANALYSIS_LIMIT) {
-        throw new AnalysisProblem("You've used your 5 free analyses.", 403, "ANONYMOUS_LIMIT_REACHED");
+      if (resetDue(usage, settings.guest.resetDays, 1)) {
+        usage = await tx.guestUsage.update({ where: { id }, data: { completed: 0, windowStartedAt: new Date() } });
       }
-      if (usage.completed + usage.reserved > ANONYMOUS_ANALYSIS_LIMIT) {
+      if (usage.completed >= settings.guest.attempts) {
+        throw new AnalysisProblem("You've used your " + settings.guest.attempts + " free analyses.", 403, "ANONYMOUS_LIMIT_REACHED");
+      }
+      if (usage.completed + usage.reserved > settings.guest.attempts) {
         throw new AnalysisProblem("Your remaining attempts are reserved by analyses in progress.", 409, "ATTEMPTS_RESERVED");
       }
     }
+    const reservation = owner.userId ? await reserveAnalysisToken(tx, owner.userId, request.key, settings.tokens.cost, wallet) : {};
     return tx.analysisJob.create({
       data: {
-        id: request.key, userId: owner.userId ?? null, guestId: owner.guest?.id ?? null,
-        videoId: request.videoId, maxResults: request.maxResults, options: request.options,
+        ...reservation, id: request.key, userId: owner.userId ?? null, guestId: owner.guest?.id ?? null,
+        videoId: request.videoId, maxResults: limit, options: request.options,
+        configuration: settings, configurationVersion: version, deadlineAt: new Date(Date.now() + settings.analysis.timeoutMinutes * 60_000),
         includeReplies: request.includeReplies, stage: "validating", expiresAt: new Date(Date.now() + day),
         seenTokens: [], replyParents: [], batches: [], finishedAt: null,
       },
@@ -134,11 +193,11 @@ export async function enqueueAnalysis(owner: Owner, request: {
   }));
 }
 
-async function checkpoint(job: AnalysisJob, data: JobUpdate, write?: (tx: Transaction) => Promise<unknown>, delay = 0) {
+async function checkpoint(job: AnalysisJob, data: JobUpdate, write?: (tx: Transaction) => Promise<unknown>, delay = 0, renew = true) {
   await retryDatabase(() => prisma.$transaction(async (tx) => {
     const updated = await tx.analysisJob.updateMany({
       where: { id: job.id, lease: job.lease, finishedAt: null },
-      data: { ...data, lease: null, expiresAt: new Date(Date.now() + day), nextRunAt: new Date(Date.now() + delay) },
+      data: { ...data, lease: null, ...(renew ? { expiresAt: new Date(Date.now() + day) } : {}), nextRunAt: new Date(Math.min(Date.now() + delay, job.deadlineAt?.getTime() ?? Infinity)) },
     });
     if (updated.count && write) await write(tx);
   }));
@@ -153,6 +212,7 @@ async function finish(job: AnalysisJob, reportStatus: "completed" | "incomplete"
       where: { id: current.guestId },
       data: { reserved: { decrement: 1 }, completed: { increment: reportStatus === "completed" ? 1 : 0 } },
     });
+    await settleAnalysisToken(tx, current, reportStatus === "completed");
     if (!job.analysisId) return;
     const analysis = await tx.analysis.update({ where: { id: job.analysisId }, data: { status: reportStatus } });
     if (analysis.userId && reportStatus !== "failed") {
@@ -167,6 +227,15 @@ async function finish(job: AnalysisJob, reportStatus: "completed" | "incomplete"
 
 async function startVideo(job: AnalysisJob) {
   const video = await getVideo(job.videoId);
+  const settings = configuration(job);
+  if (!settings.analysis.live && (video.live === "live" || video.live === "upcoming")) {
+    throw new AnalysisProblem("Live video analysis is currently disabled.", 403);
+  }
+  const duration = /^P(?:(\d+)D)?T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/.exec(video.duration);
+  if (duration && settings.analysis.maxMinutes) {
+    const minutes = Number(duration[1] ?? 0) * 1440 + Number(duration[2] ?? 0) * 60 + Number(duration[3] ?? 0) + Number(duration[4] ?? 0) / 60;
+    if (minutes > settings.analysis.maxMinutes) throw new AnalysisProblem("This video exceeds the video length limit.", 400);
+  }
   const record = await retryDatabase(() => ensureVideoRecord(video));
   const id = stableId("analysis", job.id);
   await checkpoint(job, { stage: "comments", analysisId: id, attempt: 0 }, async (tx) => {
@@ -175,7 +244,7 @@ async function startVideo(job: AnalysisJob) {
       data: {
         id, userId: current.userId, guestId: current.userId ? null : current.guestId, videoId: record.id,
         title: video.title, status: "processing", requestedLimit: job.maxResults,
-        requestOptions: { options: job.options, includeReplies: job.includeReplies },
+        requestOptions: { options: job.options, includeReplies: job.includeReplies, version: job.configurationVersion ?? 0, categories: settings.categories },
         videoSnapshot: video,
       },
     });
@@ -225,12 +294,14 @@ async function collectPage(job: AnalysisJob, analysisId: string) {
 }
 
 async function prepare(job: AnalysisJob, analysisId: string) {
-  const models = await getAvailableModels();
+  const settings = configuration(job);
+  if (!settings.features.sentiment && !settings.features.categorization) return checkpoint(job, { stage: "categorizing" });
+  const models = await getAvailableModels(getOpenRouterConfig(settings.ai));
   const rows = await prisma.comment.findMany({
     where: { analysisId }, orderBy: { position: "asc" }, select: { text: true },
   });
   const batches = planCommentBatches(rows.map(({ text }) => Buffer.byteLength(JSON.stringify(text)) + 70),
-    Math.min(...models.map((model) => model.context_length)));
+    Math.min(...models.map((model) => model.context_length)), settings.ai.batch, settings.ai.adaptive);
   await checkpoint(job, { batches, stage: "analyzing", attempt: 0 });
 }
 
@@ -238,11 +309,8 @@ function retryDelay(attempt: number, error?: OpenRouterError) {
   return Math.max(800 * 2 ** attempt, Math.min(error?.retryMs ?? 0, day - 60_000));
 }
 
-function maxAiAttempts() {
-  return Math.min(6, Math.max(3, getOpenRouterConfig().models.length));
-}
-
 async function classifyBatch(job: AnalysisJob, analysisId: string) {
+  const settings = configuration(job);
   const batchSize = job.batches[job.batch];
   const comments = await prisma.comment.findMany({
     where: {
@@ -253,9 +321,9 @@ async function classifyBatch(job: AnalysisJob, analysisId: string) {
     select: { id: true, text: true, youtubeId: true },
   });
   const input = comments.map((comment) => ({ id: comment.youtubeId ?? comment.id, text: comment.text }));
-  const matches = await analyzeComments(input, job.attempt, job.options.includes("language"));
+  const matches = await analyzeComments(input, job.attempt, job.options.includes("language"), settings);
   const missing = comments.length - matches.size;
-  const retry = missing > 0 && job.attempt + 1 < maxAiAttempts();
+  const retry = missing > 0 && job.attempt < settings.ai.retries;
   const update = retry ? { attempt: job.attempt + 1 } : advanceBatch(job, batchSize);
   await checkpoint(job, {
     ...update, classified: job.classified + matches.size,
@@ -265,7 +333,7 @@ async function classifyBatch(job: AnalysisJob, analysisId: string) {
       const result = matches.get(row.youtubeId ?? row.id);
       if (!result) continue;
       await tx.comment.update({ where: { id: row.id }, data: {
-        category: result.category, sentiment: result.sentiment, tags: result.tags,
+        category: settings.features.categorization ? result.category : null, sentiment: settings.features.sentiment ? result.sentiment : null, tags: result.tags,
         language: job.options.includes("language") ? result.language || null : null, classificationStatus: "completed",
       } });
     }
@@ -281,30 +349,23 @@ function advanceBatch(job: AnalysisJob, size: number): JobUpdate {
 }
 
 async function storeTotals(job: AnalysisJob, analysisId: string) {
-  const [total, completed, rows] = await Promise.all([
+  const settings = configuration(job);
+  const [total, rows] = await Promise.all([
     prisma.comment.count({ where: { analysisId } }),
-    prisma.comment.count({ where: { analysisId, classificationStatus: "completed" } }),
-    prisma.comment.groupBy({
-      by: ["category", "sentiment"], where: {
-        analysisId, classificationStatus: "completed", category: { in: [...categories] }, sentiment: { in: [...sentiments] },
-      }, _count: { _all: true },
-    }),
+    prisma.comment.findMany({ where: { analysisId, classificationStatus: "completed" }, select: { category: true, sentiment: true } }),
   ]);
   const categoryCounts = new Map<string, number>();
   const sentimentCounts = { Positive: 0, Negative: 0, Neutral: 0 };
-  let classified = 0;
-  for (const row of rows) {
-    const count = row._count._all;
-    categoryCounts.set(row.category!, (categoryCounts.get(row.category!) ?? 0) + count);
-    sentimentCounts[row.sentiment as keyof typeof sentimentCounts] += count;
-    classified += count;
+  const classified = rows.length;
+  for (const { category, sentiment } of rows) {
+    if (category) categoryCounts.set(category, (categoryCounts.get(category) ?? 0) + 1);
+    if (sentiment && sentiments.some((value) => value === sentiment)) sentimentCounts[sentiment as keyof typeof sentimentCounts]++;
   }
-  if (total !== job.fetched || classified !== job.classified || classified !== completed) {
-    throw new AnalysisProblem("The stored comment totals failed validation.", 500);
-  }
+  if (total !== job.fetched || classified !== job.classified) throw new AnalysisProblem("The stored comment totals failed validation.", 500);
   const ranked = [...sentiments].sort((a, b) => sentimentCounts[b] - sentimentCounts[a]);
-  const overallSentiment = !classified ? null : sentimentCounts[ranked[0]] === sentimentCounts[ranked[1]] ? "Mixed" : ranked[0];
-  await checkpoint(job, { stage: classified ? "summary" : "saving", processed: total }, async (tx) => {
+  const overallSentiment = !classified || !settings.features.sentiment ? null :
+    sentimentCounts[ranked[0]] === sentimentCounts[ranked[1]] ? "Mixed" : ranked[0];
+  await checkpoint(job, { stage: classified && settings.features.summary ? "summary" : "saving", processed: total }, async (tx) => {
     await tx.analysis.update({ where: { id: analysisId }, data: {
       totalComments: total, classifiedCount: classified, analyzedChunks: job.batch,
       overallSentiment, aiMetadata: {
@@ -319,6 +380,7 @@ async function storeTotals(job: AnalysisJob, analysisId: string) {
 }
 
 async function generateSummary(job: AnalysisJob, analysisId: string) {
+  const settings = configuration(job);
   const report = await prisma.analysis.findUniqueOrThrow({ where: { id: analysisId }, include: { categories: true } });
   const groups = await Promise.all(report.categories.map(({ name }) => prisma.comment.findMany({
     where: { analysisId, category: name }, select: { text: true, category: true, sentiment: true },
@@ -329,7 +391,7 @@ async function generateSummary(job: AnalysisJob, analysisId: string) {
     title: report.title, fetched: job.fetched, classified: job.classified,
     selectedModules: job.options, categoryCounts: report.categories.map(({ name, count }) => ({ name, count })),
     metrics: report.aiMetadata, sample,
-  }, job.summaryAttempt);
+  }, job.summaryAttempt, settings.ai);
   const optionalSections = {
     trendingTopics: "keywords", keywords: "keywords", questions: "questions", suggestions: "feature",
     featureRequests: "feature", bugReports: "bugs", spam: "spam",
@@ -337,6 +399,9 @@ async function generateSummary(job: AnalysisJob, analysisId: string) {
   for (const field of Object.keys(optionalSections) as (keyof typeof optionalSections)[]) {
     if (!job.options.includes(optionalSections[field])) summary[field] = [];
   }
+  if (!settings.ai.keywords) summary.keywords = [];
+  if (!settings.ai.topics) summary.trendingTopics = [];
+  if (!settings.ai.insights) summary.actionableInsights = [];
   await checkpoint(job, { stage: "saving" }, (tx) => tx.analysis.update({
     where: { id: analysisId }, data: {
       summary: summary.summary, keywords: summary.keywords, questions: summary.questions, featureRequests: summary.featureRequests,
@@ -347,6 +412,7 @@ async function generateSummary(job: AnalysisJob, analysisId: string) {
 }
 
 async function step(job: AnalysisJob) {
+  const settings = configuration(job);
   try {
     if (job.stage === "validating") return await checkpoint(job, { stage: "video" });
     if (job.stage === "video") return await startVideo(job);
@@ -360,22 +426,22 @@ async function step(job: AnalysisJob) {
       case "validatingResults": return await storeTotals(job, analysisId);
       case "summary": return await generateSummary(job, analysisId);
       case "saving": {
-        const status = job.classified === job.fetched && !job.collectionIssue ? "completed" : "incomplete";
+        const status = (job.classified === job.fetched || (!settings.features.categorization && !settings.features.sentiment)) && !job.collectionIssue ? "completed" : "incomplete";
         return await finish(job, status);
       }
     }
   } catch (error) {
     if (error instanceof YouTubeRequestError) {
-      if (error.status >= 500 && job.attempt < 2) return checkpoint(job, { attempt: job.attempt + 1 }, undefined, retryDelay(job.attempt));
+      if (error.status >= 500 && job.attempt < settings.ai.retries) return checkpoint(job, { attempt: job.attempt + 1 }, undefined, retryDelay(job.attempt));
       return job.fetched ? checkpoint(job, { stage: "preparing", attempt: 0, collectionIssue: error.message }) : finish(job, "failed", error.message);
     }
     if (job.stage === "preparing" && error instanceof OpenRouterError) {
-      if (error.status >= 500 && job.attempt < 2) return checkpoint(job, { attempt: job.attempt + 1 }, undefined, retryDelay(job.attempt, error));
+      if (error.status >= 500 && job.attempt < settings.ai.retries) return checkpoint(job, { attempt: job.attempt + 1 }, undefined, retryDelay(job.attempt, error));
       return checkpoint(job, { stage: "categorizing", providerIssue: error.message });
     }
     if (job.stage === "analyzing" && error instanceof OpenRouterError) {
       const issue = job.providerIssue ?? error.message;
-      if (job.attempt + 1 < maxAiAttempts()) {
+      if (job.attempt < settings.ai.retries) {
         return checkpoint(job, { attempt: job.attempt + 1, providerIssue: issue }, undefined, retryDelay(job.attempt, error));
       }
       if ([401, 402, 403, 404, 429, 503].includes(error.status) && !job.classified) {
@@ -384,12 +450,12 @@ async function step(job: AnalysisJob) {
       return checkpoint(job, { ...advanceBatch(job, job.batches[job.batch]), providerIssue: issue });
     }
     if (job.stage === "summary" && (error instanceof OpenRouterError || error instanceof Error && error.name === "ZodError")) {
-      if (job.summaryAttempt < 2) return checkpoint(job, { summaryAttempt: job.summaryAttempt + 1 }, undefined,
+      if (job.summaryAttempt < settings.ai.retries) return checkpoint(job, { summaryAttempt: job.summaryAttempt + 1 }, undefined,
         retryDelay(job.summaryAttempt, error instanceof OpenRouterError ? error : undefined));
       return checkpoint(job, { stage: "saving" });
     }
     if (error instanceof AnalysisProblem) return finish(job, "failed", error.message);
-    await checkpoint(job, {}, undefined, 2500);
+    await checkpoint(job, {}, undefined, 2500, false);
     throw error;
   }
 }
@@ -398,7 +464,7 @@ export async function advanceAnalysis(id?: string, owner?: Owner) {
   const now = new Date();
   await expireJobs(id ? { id } : {});
   const ownership = owner ? jobOwner(owner) : {};
-  const available = { ...ownership, finishedAt: null, nextRunAt: { lte: now }, expiresAt: { gt: now } };
+  const available = { ...ownership, finishedAt: null, nextRunAt: { lte: now }, expiresAt: { gt: now }, OR: [{ deadlineAt: { gt: now } }, { deadlineAt: null }, { deadlineAt: { isSet: false } }] };
   const candidate = id ? { id } : await prisma.analysisJob.findFirst({ where: available, orderBy: { nextRunAt: "asc" }, select: { id: true } });
   if (!candidate) return null;
   const lease = randomUUID();

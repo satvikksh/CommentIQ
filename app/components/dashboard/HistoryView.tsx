@@ -8,7 +8,7 @@ interface Row { id: string; title: string | null; video: { title: string }; crea
 interface Page { rows: Row[]; total: number; query: string; error?: string }
 const limit = 15;
 
-export default function HistoryView({ savedOnly }: { savedOnly: boolean }) {
+export default function HistoryView({ savedOnly, searchable, filterable, bookmarks }: { savedOnly: boolean; searchable: boolean; filterable: boolean; bookmarks: boolean }) {
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState("desc");
   const [status, setStatus] = useState("");
@@ -20,7 +20,7 @@ export default function HistoryView({ savedOnly }: { savedOnly: boolean }) {
   const [feedback, setFeedback] = useState("");
   const [refresh, setRefresh] = useState(0);
   const confirm = useRef<HTMLDialogElement>(null);
-  const params = new URLSearchParams({ search, sort, page: String(page), limit: String(limit), bookmarked: String(bookmarked) });
+  const params = new URLSearchParams({ search, sort, page: String(page), limit: String(limit), ...(bookmarked && { bookmarked: "true" }) });
   if (status) params.set("status", status);
   const query = params.toString();
   const visible = data?.query === query ? data : null;
@@ -57,10 +57,10 @@ export default function HistoryView({ savedOnly }: { savedOnly: boolean }) {
 
   return <section className="panel stack">
     <div className="filter-grid">
-      <label className="field search-filter">Search history<input type="search" value={search} maxLength={200} onChange={(event) => { setSearch(event.target.value); setPage(1); }} placeholder="Video title or summary" /></label>
-      <label className="field">Status<select value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); }}><option value="">All reports</option><option value="completed">Completed</option><option value="incomplete">Incomplete</option></select></label>
-      <label className="field">Sort<select value={sort} onChange={(event) => { setSort(event.target.value); setPage(1); }}><option value="desc">Newest</option><option value="asc">Oldest</option></select></label>
-      <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={bookmarked} onChange={(event) => { setBookmarked(event.target.checked); setPage(1); }} /> Bookmarked</label>
+      {searchable && <label className="field search-filter">Search history<input type="search" value={search} maxLength={200} onChange={(event) => { setSearch(event.target.value); setPage(1); }} placeholder="Video title" /></label>}
+      {filterable && <><label className="field">Status<select value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); }}><option value="">All reports</option><option value="completed">Completed</option><option value="incomplete">Incomplete</option></select></label>
+      <label className="field">Sort<select value={sort} onChange={(event) => { setSort(event.target.value); setPage(1); }}><option value="desc">Newest</option><option value="asc">Oldest</option></select></label></>}
+      {bookmarks && <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={bookmarked} onChange={(event) => { setBookmarked(event.target.checked); setPage(1); }} /> Bookmarked</label>}
     </div>
     {!visible ? <div className="skeleton h-28" aria-busy="true" aria-label="Loading history" /> :
       visible.error ? <p className="notice danger" role="alert">{visible.error} <button className="text-link" onClick={() => setRefresh(refresh + 1)}>Retry</button></p> :

@@ -4,6 +4,7 @@ import { Bookmark, Copy, ExternalLink, MessageSquare, ThumbsUp } from "lucide-re
 import Image from "next/image";
 import Link from "next/link";
 import { useState } from "react";
+import type { CategoryDefinition } from "@/lib/platform-contract";
 import { labelCategory } from "@/lib/category-label";
 
 export interface CommentRecord {
@@ -34,8 +35,9 @@ function avatarUrl(value: string | null) {
   } catch { return null; }
 }
 
-export default function CommentCard({ comment, analysisId, videoId, signedIn, onBookmark }: {
+export default function CommentCard({ comment, analysisId, videoId, signedIn, onBookmark, allowBookmark = true, showCategory = true, showSentiment = true, definition }: {
   comment: CommentRecord; analysisId: string; videoId: string; signedIn: boolean; onBookmark?: (saved: boolean) => void;
+  allowBookmark?: boolean; showCategory?: boolean; showSentiment?: boolean; definition?: CategoryDefinition;
 }) {
   const [saved, setSaved] = useState(Boolean(comment.bookmarked));
   const [busy, setBusy] = useState(false);
@@ -83,17 +85,17 @@ export default function CommentCard({ comment, analysisId, videoId, signedIn, on
           {comment.parentId && <span className="meta-line">Reply</span>}
         </div>
         <div className="flex items-center gap-1">
-          {signedIn ? <button className="button icon" type="button" aria-label={saved ? "Remove bookmark" : "Bookmark comment"} title={saved ? "Remove bookmark" : "Bookmark comment"}
+          {allowBookmark && (signedIn ? <button className="button icon" type="button" aria-label={saved ? "Remove bookmark" : "Bookmark comment"} title={saved ? "Remove bookmark" : "Bookmark comment"}
             aria-pressed={saved} disabled={busy} onClick={bookmark}><Bookmark size={15} fill={saved ? "currentColor" : "none"} /></button> :
-            <Link className="button icon" href={"/login?callbackUrl=" + encodeURIComponent("/results?analysisId=" + analysisId)} title="Log in to bookmark" aria-label="Log in to bookmark"><Bookmark size={15} /></Link>}
+            <Link className="button icon" href={"/login?callbackUrl=" + encodeURIComponent("/results?analysisId=" + analysisId)} title="Log in to bookmark" aria-label="Log in to bookmark"><Bookmark size={15} /></Link>)}
           <button type="button" className="button icon" onClick={copy} title="Copy comment" aria-label="Copy comment"><Copy size={15} /></button>
           {comment.youtubeId && <a className="button icon" href={original.href} target="_blank" rel="noreferrer" title="View on YouTube" aria-label="View on YouTube"><ExternalLink size={15} /></a>}
         </div>
       </div>
       <p className="comment-text" dir="auto">{comment.text}</p>
       <div className="flex flex-wrap gap-2 items-center">
-        <span className={"pill " + (comment.category ?? "")}>Category · {labelCategory(comment.category)}</span>
-        <span className={"pill " + (comment.sentiment?.toLowerCase() ?? "")}>Sentiment · {comment.sentiment ?? "Unclassified"}</span>
+        {showCategory && <span className={"pill " + (definition?.color ?? comment.category ?? "")}>Category · {definition?.name ?? labelCategory(comment.category)}</span>}
+        {showSentiment && <span className={"pill " + (comment.sentiment?.toLowerCase() ?? "")}>Sentiment · {comment.sentiment ?? "Unclassified"}</span>}
         <span className="meta-line"><ThumbsUp size={14} aria-hidden="true" /> {comment.likeCount.toLocaleString()} likes</span>
         {comment.replyCount !== null && <span className="meta-line"><MessageSquare size={14} aria-hidden="true" /> {comment.replyCount.toLocaleString()} replies</span>}
         {comment.language && <span className="pill">{comment.language}</span>}

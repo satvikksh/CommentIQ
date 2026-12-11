@@ -5,6 +5,8 @@ import Link from "next/link";
 import { ArrowRight, Check, Circle, LoaderCircle } from "lucide-react";
 import { stages, type JobProgress } from "@/lib/analysis-contract";
 
+import { walletChangedEvent } from "@/lib/billing-contract";
+
 const ordered = Object.keys(stages).filter((key) => key !== "failed") as (keyof typeof stages)[];
 
 export default function ProgressView({ jobId }: { jobId: string }) {
@@ -12,6 +14,7 @@ export default function ProgressView({ jobId }: { jobId: string }) {
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
   const [elapsed, setElapsed] = useState(0);
+  const [cancelling, setCancelling] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -33,7 +36,8 @@ export default function ProgressView({ jobId }: { jobId: string }) {
         setJob(next);
         setError("");
         failures = 0;
-        if (!next.finishedAt) {
+        if (next.finishedAt) window.dispatchEvent(new Event(walletChangedEvent));
+        else {
           timer = setTimeout(() => void tick(next.retryInMs > 3500 ? "GET" : "PATCH"),
             next.retryInMs > 3500 ? Math.min(next.retryInMs, 3500) : Math.max(140, next.retryInMs));
         }
@@ -56,6 +60,22 @@ export default function ProgressView({ jobId }: { jobId: string }) {
     const interval = job.finishedAt ? null : setInterval(update, 1000);
     return () => { clearTimeout(timer); if (interval) clearInterval(interval); };
   }, [job]);
+
+  async function cancel() {
+    setCancelling(true);
+    try {
+      const response = await fetch("/api/analyze?jobId=" + encodeURIComponent(jobId), { method: "DELETE" });
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.error ?? "Could not cancel this analysis.");
+      setJob(payload.job);
+      setRetry((current) => current + 1);
+      window.dispatchEvent(new Event(walletChangedEvent));
+    } catch (error) {
+      setError(error instanceof Error ? error.message : "Could not cancel this analysis.");
+    } finally {
+      setCancelling(false);
+    }
+  }
 
   const index = job ? ordered.indexOf(job.stage) : -1;
   const loadingPercent = job && job.totalBatches > 0 && job.fetched ? Math.round(job.processed * 100 / job.fetched) : null;
@@ -81,6 +101,7 @@ export default function ProgressView({ jobId }: { jobId: string }) {
         {stages[key]}
       </li>)}</ol>}
       {job.stage === "completed" && job.analysisId && <Link className="button primary w-fit" href={"/results?analysisId=" + job.analysisId}>View results <ArrowRight size={16} /></Link>}
+      {!job.finishedAt && <button type="button" className="button subtle w-fit" onClick={() => void cancel()} disabled={cancelling}>{cancelling ? "Cancelling…" : "Cancel analysis"}</button>}
       {job.stage === "failed" && <Link className="button w-fit" href="/analyze">Start a new analysis</Link>}
     </>}
   </section>;

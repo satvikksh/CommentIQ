@@ -1,4 +1,5 @@
 import type { Comment, Prisma } from "@prisma/client";
+import { workbook } from "./excel";
 import { categoryLabels, type Category } from "./analysis-contract";
 
 type Report = Prisma.AnalysisGetPayload<{ include: { video: true; categories: true; comments: true } }>;
@@ -15,15 +16,20 @@ function category(comment: Comment) {
   return comment.category ? categoryLabels[comment.category as Category] ?? comment.category : "Unclassified";
 }
 
-export function buildAnalysisCsv(analysis: ExportReport) {
-  const rows = [[
+function commentRows(analysis: ExportReport) {
+  return [[
     "YouTube comment ID", "Author", "Text", "Category", "Sentiment", "Likes", "Replies", "Published at", "Updated at", "Tags", "Language", "Parent comment ID", "Classification status",
   ], ...analysis.comments.map((comment) => [
     comment.youtubeId, comment.author, comment.text, category(comment), comment.sentiment, comment.likeCount,
     comment.replyCount, comment.publishedAt, comment.sourceUpdatedAt, Array.isArray(comment.tags) ? comment.tags.join(", ") : "",
     comment.language, comment.parentId, comment.classificationStatus ?? (comment.category && comment.sentiment ? "completed" : "unclassified"),
   ])];
-  return "\uFEFF" + rows.map((row) => row.map(escapeCsv).join(",")).join("\r\n");
+}
+
+export const buildAnalysisExcel = (analysis: ExportReport) => workbook(commentRows(analysis));
+
+export function buildAnalysisCsv(analysis: ExportReport) {
+  return "\uFEFF" + commentRows(analysis).map((row) => row.map(escapeCsv).join(",")).join("\r\n");
 }
 
 export function buildAnalysisJson(analysis: ExportReport) {

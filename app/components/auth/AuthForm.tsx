@@ -30,8 +30,8 @@ function PasswordField({ label, name, isNew }: { label: string; name: string; is
   </div>;
 }
 
-export default function AuthForm({ mode, callback = "/dashboard", token, recoveryAvailable = true }: {
-  mode: Mode; callback?: string; token?: string; recoveryAvailable?: boolean;
+export default function AuthForm({ mode, callback = "/dashboard", token, recoveryAvailable = true, registration = true }: {
+  mode: Mode; callback?: string; token?: string; recoveryAvailable?: boolean; registration?: boolean;
 }) {
   const hydrated = useSyncExternalStore(subscribeToHydration, () => true, () => false);
   const [busy, setBusy] = useState(false);
@@ -106,7 +106,7 @@ export default function AuthForm({ mode, callback = "/dashboard", token, recover
       <button className="button primary" disabled={!hydrated || busy} type="submit">{busy ? "Please wait…" : submitLabel}</button>
     </form>}
     <p className="text-sm muted">
-      {login ? <>New to CommentIQ? <Link className="text-link" href={"/register" + redirectQuery}>Create an account</Link></> :
+      {login ? registration && <>New to CommentIQ? <Link className="text-link" href={"/register" + redirectQuery}>Create an account</Link></> :
         signup ? <>Already have an account? <Link className="text-link" href={"/login" + redirectQuery}>Log in</Link></> :
         reset && disabled ? <Link className="text-link" href="/forgot-password">Request a new reset link</Link> :
         <Link className="text-link" href="/login">Back to log in</Link>}

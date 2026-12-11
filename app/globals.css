@@ -249,3 +249,16 @@ input::placeholder { color: var(--muted-foreground); opacity: .82; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
 }
+
+
+.wallet-nav { display: inline-flex; align-items: center; gap: .3rem; white-space: nowrap; }
+.wallet-balance svg { color: var(--accent-ink); }
+.wallet-recharge { color: var(--accent-ink); }
+@media (max-width: 1050px) {
+  .wallet-nav-label { display: none; }
+}
+@media (max-width: 520px) {
+  .site-header:has(.wallet-nav) .site-nav { flex-wrap: wrap; gap: .4rem; padding-block: .55rem; }
+  .site-header:has(.wallet-nav) .site-actions { margin-left: auto; }
+  .workspace-top .wallet-nav .button { padding-inline: .48rem; }
+}

@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { hash } from "bcryptjs";
+import { adminChecks } from "./admin.mjs";
+import { hashPassword } from "better-auth/crypto";
+import { billingChecks } from "./billing.mjs";
 import { spawn } from "node:child_process";
 import { setTimeout as wait } from "node:timers/promises";
 import { PrismaClient } from "@prisma/client";
@@ -7,13 +11,21 @@ import { guestBrowserChecks, memberBrowserChecks, startBrowser } from "./browser
 import { classificationRequests, failedId, mail, modelsUsed, partialId, repliesId, startFixtures, youtubeId } from "./fixtures.mjs";
 
 const database = process.env.COMMENTIQ_TEST_DATABASE_URL;
-if (!database || !/^mongodb:\/\/127\.0\.0\.1:\d+\/commentiq_qa\b/.test(database)) {
+if (!database || !/^mongodb:\/\/127\.0\.0\.1:\d+\/commentiq_qa(?:_[a-z0-9]+)?(?:\?|$)/.test(database)) {
   throw new Error("COMMENTIQ_TEST_DATABASE_URL must point to a loopback replica set and the commentiq_qa database.");
 }
 const port = Number(process.env.COMMENTIQ_TEST_PORT ?? 32971);
 const base = "http://127.0.0.1:" + port;
 const fixture = "http://127.0.0.1:" + (port + 1);
 const fixtureIp = "2001:db8:" + randomUUID().slice(0, 8).match(/.{4}/g).join(":") + "::5";
+const prisma = new PrismaClient({ datasourceUrl: database });
+const adminId = randomBytes(12).toString("hex");
+const adminEmail = "qa-admin-" + randomUUID() + "@example.test";
+const adminPassword = "QA-admin-password-9123!";
+await prisma.user.create({ data: {
+  id: adminId, name: "Legacy QA administrator", email: adminEmail,
+  accounts: { create: { providerId: "credential", accountId: adminId, password: await hashPassword(adminPassword) } },
+} });
 const server = await startFixtures(port + 1);
 const env = {
   ...process.env, NODE_ENV: "production", DATABASE_URL: database, BETTER_AUTH_URL: base,
@@ -23,11 +35,15 @@ const env = {
   OPENROUTER_MODEL: "qa/unlisted", OPENROUTER_FALLBACK_MODELS: "qa/free,qa/free,qa/fallback,qa/paid",
   OPENROUTER_ALLOW_PAID: "false", PASSWORD_RESET_WEBHOOK_URL: fixture + "/mail",
   ANALYSIS_WORKER_SECRET: "qa-worker-token", TRUSTED_IP_HEADER: "x-qa-peer-ip",
+  CASHFREE_APP_ID: "fixture-cashfree-app", CASHFREE_SECRET_KEY: "fixture-cashfree-secret", CASHFREE_ENV: "sandbox",
+  CASHFREE_API_VERSION: "2026-01-01", CASHFREE_WEBHOOK_URL: "https://payments.example.test/api/payments/webhook",
+  NEXT_PUBLIC_APP_URL: base, ADMIN_EMAIL: adminEmail, ADMIN_PASSWORD_HASH: "bcrypt-base64:" + Buffer.from(await hash(adminPassword, 8)).toString("base64"),
+  ADMIN_SESSION_SECRET: randomBytes(32).toString("hex"), COMMENTIQ_CASHFREE_FIXTURE: fixture,
+  NODE_OPTIONS: "--import=" + new URL("./cashfree-fetch.mjs", import.meta.url).href,
 };
 const app = spawn(process.execPath, ["node_modules/next/dist/bin/next", "start", "--hostname", "127.0.0.1", "--port", String(port)], {
   env, stdio: ["ignore", "inherit", "inherit"],
 });
-const prisma = new PrismaClient({ datasourceUrl: database });
 
 class Client {
   cookies = new Map();
@@ -36,8 +52,8 @@ class Client {
     const response = await fetch(new URL(path, base), {
       method, redirect: follow ? "follow" : "manual",
       headers: { Cookie: cookie, Origin: base, "x-qa-peer-ip": fixtureIp, ...(body ? { "Content-Type": "application/json" } : {}), ...(key ? { "Idempotency-Key": key } : {}), ...headers },
-      body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(30_000),
-    });
+      body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(45_000),
+    }).catch((error) => { throw new Error(method + " " + path + " failed before receiving a response.", { cause: error }); });
     for (const header of response.headers.getSetCookie()) {
       const [pair] = header.split(";");
       const separator = pair.indexOf("=");
@@ -251,6 +267,8 @@ try {
   assert.equal((await prisma.commentBookmark.count({ where: { analysisId: id } })), 0);
   assert.equal((await prisma.comment.count({ where: { analysisId: id } })), 0);
   assert.equal(await prisma.comment.findUnique({ where: { id: comment.id } }), null);
+  await billingChecks({ Client, prisma, finish, base, adminId, adminEmail, adminPassword, browser });
+  await adminChecks({ Client, prisma, finish, base, adminEmail, adminPassword, browser });
   console.log("Integration passed: auth, reset reuse, guest quota and claim, recoverable provider errors, 10/100/500/1000 comments, replies, data fidelity, filters, exports, ownership, bookmarks, settings and deletion.");
 } finally {
   await browser?.stop();

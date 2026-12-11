@@ -1,7 +1,9 @@
+import { getPlatform } from "./platform";
 import { prisma } from "@/lib/prisma";
 import { commentMetrics, hasSentiment, publishedReport } from "./report.service";
 
 export async function dashboardData(userId: string) {
+  const { features } = await getPlatform();
   const since = new Date();
   since.setUTCMonth(since.getUTCMonth() - 5, 1);
   since.setUTCHours(0, 0, 0, 0);
@@ -54,8 +56,16 @@ export async function dashboardData(userId: string) {
     if (month && row.sentiment && Object.hasOwn(sentimentCounts, row.sentiment)) month[row.sentiment as keyof typeof sentimentCounts] += row._count._all;
   }
   return {
-    stats: { totalAnalyses, videosAnalyzed: videos.length, fetched, classified, savedReports, savedAnalyses, bookmarks },
-    recent, activity, notifications, recentComments, sentimentCounts, trends: [...trends.values()],
-    categoryCounts: categoryCounts.sort((a, b) => b.count - a.count),
+    stats: { totalAnalyses, videosAnalyzed: videos.length, fetched, classified: features.sentiment || features.categorization ? classified : 0,
+      savedReports: features.reports ? savedReports : 0, savedAnalyses: features.bookmarks ? savedAnalyses : 0, bookmarks: features.bookmarks ? bookmarks : 0 },
+    recent: features.history ? recent.map((item) => ({ ...item, ...(features.summary ? {} : { summary: null, aiMetadata: null,
+      keywords: null, featureRequests: null, bugReports: null, questions: null, complaints: null, spam: null, recommendations: null }),
+      overallSentiment: features.sentiment ? item.overallSentiment : null })) : [],
+    activity, notifications, recentComments: recentComments.map((comment) => ({
+      ...comment, category: features.categorization ? comment.category : null, sentiment: features.sentiment ? comment.sentiment : null,
+    })),
+    sentimentCounts: features.sentiment ? sentimentCounts : { Positive: 0, Negative: 0, Neutral: 0 },
+    trends: features.sentiment ? [...trends.values()] : [],
+    categoryCounts: features.categorization ? categoryCounts.sort((a, b) => b.count - a.count) : [],
   };
 }

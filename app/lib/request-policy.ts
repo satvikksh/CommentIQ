@@ -46,27 +46,33 @@ export async function rateAllowed(scope: string, identity: string, max: number, 
   return result.count <= max;
 }
 
-export async function readJsonBody(req: NextRequest, maxBytes = 16_384): Promise<unknown> {
-  const contentType = req.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
-  if (contentType !== "application/json" || Number(req.headers.get("content-length")) > maxBytes || !req.body) return null;
+export async function readLimitedBody(req: Request, maxBytes: number): Promise<Buffer | null> {
+  if (Number(req.headers.get("content-length")) > maxBytes || !req.body) return null;
   const reader = req.body.getReader();
-  const decoder = new TextDecoder();
+  const chunks: Uint8Array[] = [];
   let length = 0;
-  let json = "";
   try {
     for (;;) {
       const { value, done } = await reader.read();
-      if (done) return JSON.parse(json + decoder.decode()) as unknown;
+      if (done) return Buffer.concat(chunks, length);
       length += value.byteLength;
       if (length > maxBytes) {
         await reader.cancel();
         return null;
       }
-      json += decoder.decode(value, { stream: true });
+      chunks.push(value);
     }
   } catch {
     return null;
   } finally {
     reader.releaseLock();
   }
+}
+
+export async function readJsonBody(req: NextRequest, maxBytes = 16_384): Promise<unknown> {
+  const contentType = req.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+  if (contentType !== "application/json") return null;
+  const body = await readLimitedBody(req, maxBytes);
+  if (!body) return null;
+  try { return JSON.parse(body.toString("utf8")) as unknown; } catch { return null; }
 }

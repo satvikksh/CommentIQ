@@ -5,17 +5,19 @@ import Image from "next/image";
 import { useRouter } from "next/navigation";
 import { useEffect, useId, useRef, useState } from "react";
 import { ArrowRight, Link2, Search, Video, X } from "lucide-react";
-import { defaultOptions, insightOptions, type JobProgress } from "@/lib/analysis-contract";
+import { DEFAULT_GUEST_ATTEMPTS, defaultOptions, insightOptions, type JobProgress } from "@/lib/analysis-contract";
+
+import { walletChangedEvent, type WalletBalance } from "@/lib/billing-contract";
 
 type VideoPreview = { id: string; title: string; thumbnail: string | null; channelTitle: string; comments: number | null };
-type Usage = { remaining: number | null; reserved: number; recent: { id: string; title: string | null }[] };
+type Usage = { enabled: boolean; guestEnabled: boolean; registration: boolean; recharge: boolean; categorization: boolean; sentiment: boolean; summary: boolean; cost: number; limit: number; min: number; max: number; default: number; replies: boolean; remaining: number | null; reserved: number; wallet?: WalletBalance; recent: { id: string; title: string | null }[] };
 
-export default function AnalysisForm({ compact = false, defaults = defaultOptions }: { compact?: boolean; defaults?: string[] }) {
+export default function AnalysisForm({ compact = false, defaults = defaultOptions, cta = "" }: { compact?: boolean; defaults?: string[]; cta?: string }) {
   const router = useRouter();
   const urlId = useId();
   const [usage, setUsage] = useState<Usage | null>(null);
   const [url, setUrl] = useState("");
-  const [limit, setLimit] = useState("100");
+  const [limit, setLimit] = useState("");
   const [replies, setReplies] = useState(false);
   const [modules, setModules] = useState(defaults);
   const [preview, setPreview] = useState<VideoPreview | null>(null);
@@ -23,9 +25,12 @@ export default function AnalysisForm({ compact = false, defaults = defaultOption
   const [message, setMessage] = useState("");
   const [usageError, setUsageError] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
+  const tokenDialog = useRef<HTMLDialogElement>(null);
   const requestKey = useRef<{ body: string; key: string } | null>(null);
   const submitting = useRef(false);
   const ready = usage !== null || usageError;
+  const noGuest = usage?.remaining !== null && usage?.guestEnabled === false;
+  const insufficient = !!usage?.wallet && usage.wallet.availableBalance < usage.cost;
 
   useEffect(() => {
     const control = new AbortController();
@@ -47,24 +52,32 @@ export default function AnalysisForm({ compact = false, defaults = defaultOption
   async function start(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitting.current || !ready) return;
-    if (usage?.remaining === 0) { dialog.current?.showModal(); return; }
+    if (usage?.enabled === false) return;
+    if (noGuest || usage?.remaining === 0) { dialog.current?.showModal(); return; }
+    if (insufficient) { tokenDialog.current?.showModal(); return; }
     submitting.current = true;
     setPending("start");
     setMessage("");
-    const body = JSON.stringify({ url, maxResults: Number(limit), includeReplies: replies, options: modules });
+    const body = JSON.stringify({ url, ...(limit && { maxResults: Number(limit) }), includeReplies: usage?.replies === false ? false : replies, options: modules });
     try {
       if (requestKey.current?.body !== body) requestKey.current = { body, key: crypto.randomUUID() };
       const options = { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": requestKey.current.key }, body };
       let response = await fetch("/api/analyze", options);
       if (response.status === 428) response = await fetch("/api/analyze", options);
       const data = await response.json();
-      if (data.code === "ANONYMOUS_LIMIT_REACHED") {
-        setUsage((current) => ({ remaining: 0, reserved: 0, recent: current?.recent ?? [] }));
+      if (data.code === "ANONYMOUS_LIMIT_REACHED" || data.code === "GUEST_DISABLED") {
+        setUsage((current) => current ? { ...current, remaining: 0, guestEnabled: data.code !== "GUEST_DISABLED" } : current);
         dialog.current?.showModal();
+        return;
+      }
+      if (data.code === "INSUFFICIENT_TOKENS") {
+        tokenDialog.current?.showModal();
+        window.dispatchEvent(new Event(walletChangedEvent));
         return;
       }
       if (!response.ok || !data.job) throw new Error(data.error ?? "The analysis could not start.");
       const job = data.job as JobProgress;
+      window.dispatchEvent(new Event(walletChangedEvent));
       router.push("/processing?jobId=" + encodeURIComponent(job.id));
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "The analysis could not start.");
@@ -101,17 +114,17 @@ export default function AnalysisForm({ compact = false, defaults = defaultOption
         <label htmlFor={urlId} className="flex items-center gap-2"><Link2 size={15} aria-hidden="true" /> YouTube video link</label>
         <div className="inline-form">
           <input id={urlId} type="text" value={url} onChange={(event) => { setUrl(event.target.value); setPreview(null); }} placeholder="https://youtube.com/watch?v=…" required maxLength={2048} autoCapitalize="off" spellCheck={false} />
-          {compact && <button className="button primary" type="submit" disabled={Boolean(pending) || !ready}>{pending ? "Starting…" : "Analyze comments"} <ArrowRight size={16} /></button>}
+          {compact && <button className="button primary" type="submit" disabled={Boolean(pending) || !ready || usage?.enabled === false}>{pending ? "Starting…" : (cta || "Analyze comments")} <ArrowRight size={16} /></button>}
         </div>
       </div>
       {!compact && <>
         <div className="flex flex-wrap items-end gap-4">
-          <label className="field">Maximum comments<input type="number" min="1" max="1000" required value={limit} onChange={(event) => setLimit(event.target.value)} /></label>
-          <label className="flex min-h-10 items-center gap-2 text-sm"><input type="checkbox" checked={replies} onChange={(event) => setReplies(event.target.checked)} /> Include public replies</label>
+          <label className="field">Maximum comments<input type="number" min={usage?.min ?? 1} max={usage?.max ?? 1000} required value={limit || usage?.default || 100} onChange={(event) => setLimit(event.target.value)} /></label>
+          {usage?.replies !== false && <label className="flex min-h-10 items-center gap-2 text-sm"><input type="checkbox" checked={replies} onChange={(event) => setReplies(event.target.checked)} /> Include public replies</label>}
         </div>
         <details>
           <summary className="font-semibold text-sm">Analysis options</summary>
-          <div className="mt-3 grid gap-3 sm:grid-cols-2">{Object.entries(insightOptions).map(([key, title]) =>
+          <div className="mt-3 grid gap-3 sm:grid-cols-2">{Object.entries(insightOptions).filter(([key]) => key === "sentiment" ? usage?.sentiment !== false : key === "categories" ? usage?.categorization !== false : key === "language" || usage?.summary !== false).map(([key, title]) =>
             <label className="flex gap-2 items-center text-sm" key={key}><input type="checkbox" checked={modules.includes(key)}
               disabled={key === "sentiment" || key === "categories"}
               onChange={(event) => setModules(event.target.checked ? [...modules, key] : modules.filter((item) => item !== key))} /> {title}{(key === "sentiment" || key === "categories") && <span className="muted text-xs">Always included</span>}</label>
@@ -119,8 +132,8 @@ export default function AnalysisForm({ compact = false, defaults = defaultOption
           <button type="button" className="button mt-3" onClick={savePreset}>Save preset</button>
         </details>
         <div className="flex flex-wrap gap-2">
-          <button type="submit" className="button primary" disabled={Boolean(pending) || !ready}>{pending === "start" ? "Starting…" : "Analyze comments"} <ArrowRight size={16} /></button>
-          <button type="button" className="button" onClick={previewVideo} disabled={Boolean(pending) || !url.trim()}><Search size={16} /> {pending === "preview" ? "Loading…" : "Preview video"}</button>
+          <button type="submit" className="button primary" disabled={Boolean(pending) || !ready || usage?.enabled === false}>{pending === "start" ? "Starting…" : (cta || "Analyze comments")} <ArrowRight size={16} /></button>
+          <button type="button" className="button" onClick={previewVideo} disabled={Boolean(pending) || !url.trim() || insufficient || noGuest || usage?.enabled === false}><Search size={16} /> {pending === "preview" ? "Loading…" : "Preview video"}</button>
         </div>
         {preview && <div className="flex flex-wrap gap-3 items-center">
           {preview.thumbnail && <Image src={preview.thumbnail} alt="" width={144} height={81} className="rounded max-w-full" />}
@@ -129,8 +142,10 @@ export default function AnalysisForm({ compact = false, defaults = defaultOption
       </>}
     </form>
     <div className="meta-line">
-      {usage?.remaining === null ? <span>Analyses are saved to your workspace.</span> : usage ?
-        <span>{usage.remaining} of 5 free analyses remaining{usage.reserved ? " · " + usage.reserved + " in progress" : ""}</span> :
+      {usage?.enabled === false ? <span>Analysis is currently unavailable.</span> : noGuest ? <span>Sign in to start an analysis.</span> :
+        usage?.wallet ? <span>Analysis cost · {usage.cost} {usage.cost === 1 ? "token" : "tokens"} · {usage.wallet.availableBalance.toLocaleString("en-IN")} available
+        {!insufficient && " · " + (usage.wallet.availableBalance - usage.cost).toLocaleString("en-IN") + " after a successful new analysis"}</span> : usage?.remaining === null ? <span>Analyses are saved to your workspace.</span> : usage ?
+        <span>{usage.remaining} of {usage.limit} free analyses remaining{usage.reserved ? " · " + usage.reserved + " in progress" : ""}</span> :
         <span>{usageError ? "Guest availability will be checked when you start." : "Checking free analyses…"}</span>}
       {compact && <Link className="text-link" href="/analyze">Analysis options <span aria-hidden="true">↗</span></Link>}
     </div>
@@ -144,9 +159,18 @@ export default function AnalysisForm({ compact = false, defaults = defaultOption
           <span className="preview-icon"><Video size={18} /></span>
           <button type="button" className="button icon" aria-label="Close" onClick={() => dialog.current?.close()}><X size={18} /></button>
         </div>
-        <h2 id="quota-message">You&apos;ve used your 5 free analyses</h2>
+        <h2 id="quota-message">{noGuest ? "Sign in to analyze a video" : "You’ve used your " + (usage?.limit ?? DEFAULT_GUEST_ATTEMPTS) + " free analyses"}</h2>
         <p className="muted">Create a free account or log in to continue analyzing YouTube comments and access your analysis history.</p>
-        <div className="flex flex-wrap gap-2"><Link href="/register?callbackUrl=/analyze" className="button primary">Create free account</Link><Link href="/login?callbackUrl=/analyze" className="button">Log in</Link></div>
+        <div className="flex flex-wrap gap-2">{usage?.registration !== false && <Link href="/register?callbackUrl=/analyze" className="button primary">Create free account</Link>}<Link href="/login?callbackUrl=/analyze" className="button">Log in</Link></div>
+      </div>
+    </dialog>
+    <dialog className="panel modal" ref={tokenDialog} aria-labelledby="token-quota-message">
+      <div className="stack">
+        <h2 id="token-quota-message">You&apos;re out of tokens</h2>
+        <p className="muted">This analysis requires {usage?.cost ?? 1} {usage?.cost === 1 ? "token" : "tokens"}.</p>
+        <p className="meta-line">Current balance · {usage?.wallet?.availableBalance ?? 0} tokens</p>
+        <div className="flex flex-wrap gap-2">{usage?.recharge !== false && <Link className="button primary" href="/recharge">Recharge tokens</Link>}
+          <button className="button" type="button" onClick={() => tokenDialog.current?.close()}>Cancel</button></div>
       </div>
     </dialog>
   </div>;

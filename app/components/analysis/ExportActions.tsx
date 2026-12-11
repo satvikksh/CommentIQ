@@ -4,8 +4,8 @@ import { useState } from "react";
 import Link from "next/link";
 import { Bookmark, Clipboard, FileDown } from "lucide-react";
 
-export default function ExportActions({ analysisId, summary, signedIn, initialSaved, filters, preferredFormat = "csv" }: {
-  analysisId: string; summary: string | null; signedIn: boolean; initialSaved: boolean; filters: string; preferredFormat?: string;
+export default function ExportActions({ analysisId, summary, signedIn, initialSaved, filters, preferredFormat = "csv", formats, allowBookmark = true, allowSave = true }: {
+  analysisId: string; summary: string | null; signedIn: boolean; initialSaved: boolean; filters: string; preferredFormat?: string; formats: string[]; allowBookmark?: boolean; allowSave?: boolean;
 }) {
   const [saved, setSaved] = useState(initialSaved);
   const [reportUrl, setReportUrl] = useState("");
@@ -56,18 +56,19 @@ export default function ExportActions({ analysisId, summary, signedIn, initialSa
     finally { setBusy(""); }
   }
 
+  if (!formats.length && !allowBookmark && !allowSave && !summary) return null;
   return <section className="panel stack">
     <h2>Export & save</h2>
-    <div className="flex flex-wrap items-end gap-2">
-      <label className="field">Format<select value={format} onChange={(event) => setFormat(event.target.value)}><option value="csv">CSV</option><option value="json">JSON</option><option value="pdf">PDF</option></select></label>
+    {!!formats.length && <div className="flex flex-wrap items-end gap-2">
+      <label className="field">Format<select value={format} onChange={(event) => setFormat(event.target.value)}>{formats.map((value) => <option value={value} key={value}>{value === "xlsx" ? "Excel" : value.toUpperCase()}</option>)}</select></label>
       <label className="field">Comments<select value={scope} onChange={(event) => setScope(event.target.value)}><option value="filtered">Current filters</option><option value="all">All comments</option></select></label>
       <button className="button primary" type="button" onClick={download} disabled={Boolean(busy)}><FileDown size={15} /> {busy === "export" ? "Preparing…" : "Download"}</button>
-    </div>
+    </div>}
     <div className="flex flex-wrap gap-2">
       {signedIn ? <>
-        <button className="button" type="button" onClick={() => save("bookmark")} disabled={Boolean(busy)} aria-pressed={saved}><Bookmark size={15} /> {saved ? "Remove analysis bookmark" : "Bookmark analysis"}</button>
-        <button className="button" type="button" onClick={() => save("report")} disabled={Boolean(busy)}>Save report</button>
-      </> : <Link className="button" href={"/login?callbackUrl=" + callback}>Log in to save this report</Link>}
+        {allowBookmark && <button className="button" type="button" onClick={() => save("bookmark")} disabled={Boolean(busy)} aria-pressed={saved}><Bookmark size={15} /> {saved ? "Remove analysis bookmark" : "Bookmark analysis"}</button>}
+        {allowSave && <button className="button" type="button" onClick={() => save("report")} disabled={Boolean(busy)}>Save report</button>}
+      </> : (allowBookmark || allowSave) && <Link className="button" href={"/login?callbackUrl=" + callback}>Log in to save this report</Link>}
       {summary && <button className="button" onClick={() => copy(summary)} type="button"><Clipboard size={15} /> Copy summary</button>}
       {reportUrl && <button className="button" onClick={() => copy(reportUrl)} type="button"><Clipboard size={15} /> Copy private report link</button>}
     </div>

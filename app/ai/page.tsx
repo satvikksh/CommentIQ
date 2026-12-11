@@ -1,3 +1,4 @@
+import { getPlatform } from "@/services/platform";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { requireUser } from "@/lib/auth/server";
@@ -9,6 +10,7 @@ export const metadata: Metadata = { title: "AI insights" };
 
 export default async function AiInsights() {
   const { id } = await requireUser();
+  if (!(await getPlatform()).features.summary) return <Workbench><section className="panel stack"><h1>Feature unavailable</h1><p>This feature is currently disabled.</p></section></Workbench>;
   const analyses = await prisma.analysis.findMany({
     where: { userId: id, ...publishedReport }, select: { id: true, title: true, summary: true, aiMetadata: true, createdAt: true },
     orderBy: { createdAt: "desc" }, take: 20,
