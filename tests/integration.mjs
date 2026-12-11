@@ -21,7 +21,8 @@ const fixtureIp = "2001:db8:" + randomUUID().slice(0, 8).match(/.{4}/g).join(":"
 const prisma = new PrismaClient({ datasourceUrl: database });
 const adminId = randomBytes(12).toString("hex");
 const adminEmail = "qa-admin-" + randomUUID() + "@example.test";
-const adminPassword = "QA-admin-password-9123!";
+const adminPasswordOnly = process.env.COMMENTIQ_TEST_ADMIN_PASSWORD_ONLY === "1";
+const adminPassword = adminPasswordOnly ? " QA-admin-password-9123! " : "QA-admin-password-9123!";
 await prisma.user.create({ data: {
   id: adminId, name: "Legacy QA administrator", email: adminEmail,
   accounts: { create: { providerId: "credential", accountId: adminId, password: await hashPassword(adminPassword) } },
@@ -37,7 +38,9 @@ const env = {
   ANALYSIS_WORKER_SECRET: "qa-worker-token", TRUSTED_IP_HEADER: "x-qa-peer-ip",
   CASHFREE_APP_ID: "fixture-cashfree-app", CASHFREE_SECRET_KEY: "fixture-cashfree-secret", CASHFREE_ENV: "sandbox",
   CASHFREE_API_VERSION: "2026-01-01", CASHFREE_WEBHOOK_URL: "https://payments.example.test/api/payments/webhook",
-  NEXT_PUBLIC_APP_URL: base, ADMIN_EMAIL: adminEmail, ADMIN_PASSWORD_HASH: "bcrypt-base64:" + Buffer.from(await hash(adminPassword, 8)).toString("base64"),
+  NEXT_PUBLIC_APP_URL: base, ADMIN_EMAIL: " " + adminEmail.toUpperCase() + " ",
+  ADMIN_PASSWORD: adminPasswordOnly ? adminPassword : "",
+  ADMIN_PASSWORD_HASH: adminPasswordOnly ? "" : "bcrypt-base64:" + Buffer.from(await hash(adminPassword, 8)).toString("base64"),
   ADMIN_SESSION_SECRET: randomBytes(32).toString("hex"), COMMENTIQ_CASHFREE_FIXTURE: fixture,
   NODE_OPTIONS: "--import=" + new URL("./cashfree-fetch.mjs", import.meta.url).href,
 };

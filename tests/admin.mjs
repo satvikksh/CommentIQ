@@ -29,13 +29,17 @@ export async function adminChecks({ Client, prisma, finish, base, adminEmail, ad
   assert.equal(new URL(redirect.headers.get("location"), base).pathname, "/adminlogin");
   assert.equal((await guest.json("/api/admin/dashboard")).status, 401);
   assert.equal((await post(admin, "/api/admin/login", { ...credentials, password: "incorrect" })).status, 401);
+  if (adminPassword.trim() !== adminPassword) {
+    assert.equal((await post(admin, "/api/admin/login", { ...credentials, password: adminPassword.trim() })).status, 401);
+  }
   assert.equal((await admin.json("/api/admin/login", { method: "POST", body: credentials, headers: { Origin: "https://untrusted.example" } })).status, 403);
-  const login = await admin.request("/api/admin/login", { method: "POST", body: credentials });
+  const login = await admin.request("/api/admin/login", { method: "POST", body: { ...credentials, email: " " + adminEmail.toUpperCase() + " " } });
   assert.equal(login.status, 200);
   const cookie = login.headers.getSetCookie().find((header) => header.startsWith("commentiq_admin="));
   for (const attribute of ["HttpOnly", "Secure", "SameSite=strict", "Max-Age=28800"]) assert.ok(cookie.toLowerCase().includes(attribute.toLowerCase()));
   assert.equal((await admin.json("/api/admin/session")).status, 200);
   assert.equal((await admin.request("/admin/dashboard")).status, 200);
+  assert.equal(new URL((await admin.request("/adminlogin")).headers.get("location"), base).pathname, "/admin/dashboard");
   assert.equal((await admin.json("/api/tokens/balance")).status, 401);
   const overview = success(await admin.json("/api/admin/dashboard?range=month30"));
   assert.ok(overview.cards.Users["Registered users"] >= 1);

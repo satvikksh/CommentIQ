@@ -3,7 +3,6 @@
 import { Eye, EyeOff, ShieldCheck } from "lucide-react";
 import Link from "next/link";
 import { useState, useSyncExternalStore } from "react";
-import { useRouter } from "next/navigation";
 import Brand from "@/components/layout/Brand";
 import ThemeControl, { type Theme } from "@/components/layout/ThemeControl";
 import { adminFetch } from "./client";
@@ -15,7 +14,6 @@ export default function AdminLogin({ theme }: { theme: Theme }) {
   const [visible, setVisible] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
-  const router = useRouter();
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -25,8 +23,7 @@ export default function AdminLogin({ theme }: { theme: Theme }) {
     const fields = new FormData(event.currentTarget);
     try {
       await adminFetch("login", "POST", { email: fields.get("email"), password: fields.get("password") });
-      router.replace("/admin/dashboard");
-      router.refresh();
+      window.location.replace("/admin/dashboard");
     } catch (error) {
       setPending(false);
       setError(error instanceof Error ? error.message : "Sign-in failed.");

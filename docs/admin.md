@@ -7,14 +7,15 @@ Open `/adminlogin` on the configured application origin. Successful sign-in open
 | Variable | Configuration |
 | --- | --- |
 | `ADMIN_EMAIL` | Email address for the administrator identity |
-| `ADMIN_PASSWORD_HASH` | bcrypt hash for the admin password. Use cost 12 in production |
-| `ADMIN_PASSWORD` | Optional local development password when the hash field is empty |
+| `ADMIN_PASSWORD_HASH` | Preferred credential in production. Use a bcrypt hash at cost 12, ideally in the `bcrypt-base64:` format below |
+| `ADMIN_PASSWORD` | Exact password stored as a server-side secret. Supported in development and production when `ADMIN_PASSWORD_HASH` is unset |
 | `ADMIN_SESSION_SECRET` | Stable random secret with at least 32 characters. Generate it with `openssl rand -hex 32` |
 | `BETTER_AUTH_URL` | Canonical browser origin used to validate administrator mutations. In development, an exact same-origin request on a loopback host is also accepted, so the admin portal works on the active local port |
 | `DATABASE_URL` | MongoDB replica-set URI. A replica set is required for transactions |
+| `ADMIN_AUTH_DEBUG` | Optional. Set to `true` temporarily to log administrator sign-in stages and boolean results on the server |
 | `TRUSTED_IP_HEADER` | Optional client IP header set and overwritten by your trusted reverse proxy |
 
-The application uses bcrypt for production sign-in and requires a password of at most 72 UTF-8 bytes. Generate a hash from a password entered in the terminal. This example uses Zsh.
+Administrator passwords have a maximum length of 72 UTF-8 bytes. Generate a bcrypt hash from a password entered in the terminal. This example uses Zsh.
 
 ```sh
 read -rs 'admin_password?Admin password: '
@@ -32,7 +33,14 @@ console.log("bcrypt-base64:" + Buffer.from(await hash(password.toString("utf8"),
 unset admin_password
 ```
 
-Save the output as `ADMIN_PASSWORD_HASH` in `.env.local`. The generated value encodes the bcrypt hash so Next.js dotenv leaves its dollar signs intact. A traditional bcrypt hash is also accepted when its dollar signs are escaped for dotenv. Leave `ADMIN_PASSWORD` empty when using a hash. Set `ADMIN_EMAIL` and restart the server after updating credentials or secrets. Rotating `ADMIN_SESSION_SECRET` invalidates existing administrator cookies. See the billing section of the [README](../README.md) for Cashfree settings and the main setup section for YouTube and OpenRouter credentials.
+Save the output as `ADMIN_PASSWORD_HASH` in `.env.local` for local development or as a server-side variable in Vercel. The encoded format avoids dotenv expansion of dollar signs. If a hash is configured, it takes precedence. A malformed hash returns a server configuration error. When using `ADMIN_PASSWORD`, paste the exact password into Vercel without adding quotation marks or spaces. The application preserves case and whitespace in passwords and trims and lowercases email addresses. Rotating `ADMIN_SESSION_SECRET` invalidates existing administrator cookies. See the [README](../README.md) for provider configuration.
+
+## Vercel rollout and diagnosis
+
+1. In the CommentIQ project, open **Settings → Environment Variables** and select **Production**. Set `ADMIN_EMAIL`, `ADMIN_SESSION_SECRET`, and either `ADMIN_PASSWORD_HASH` or `ADMIN_PASSWORD`. Keep administrator values server-side. Set `BETTER_AUTH_URL` to the exact public HTTPS origin. If you need admin sign-in on a Preview, scope its credentials and `BETTER_AUTH_URL` to that Preview environment and origin. [Vercel environment settings](https://vercel.com/docs/environment-variables/managing-environment-variables)
+2. Deploy a revision that contains the fix. If the revision is already deployed and you change the variables, redeploy it from **Deployments**. Vercel applies environment changes to new deployments. [Vercel deployment management](https://vercel.com/docs/deployments/managing-deployments)
+3. Open `/adminlogin` on that origin. Verify that a valid login opens `/admin/dashboard`, a refresh keeps the session, and logout returns to `/adminlogin`. An invalid password should return HTTP 401. Missing or invalid credential configuration should return HTTP 503 with `ADMIN_CONFIGURATION`.
+4. If login still fails, temporarily set `ADMIN_AUTH_DEBUG=true` for the affected environment and redeploy. Filter the runtime logs for `CommentIQ admin authentication`. The `configuration` stage reports a reason code and variable presence. The `credentials` stage reports whether the email and password matched. The `origin` and `session` stages identify origin rejection and session creation failure. Remove the variable and redeploy after diagnosis. [Vercel runtime logs](https://vercel.com/docs/logs/runtime)
 
 ## Database rollout
 
