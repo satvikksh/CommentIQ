@@ -4,7 +4,7 @@ import { useState } from "react";
 import { Menu, LogOut, ChevronRight, ExternalLink, ShieldCheck } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import Brand from "@/components/layout/Brand";
+import BrandLogo from "@/components/layout/BrandLogo";
 import ThemeControl, { type Theme } from "@/components/layout/ThemeControl";
 import { adminSections, type AdminSection } from "./navigation";
 import { adminFetch } from "./client";
@@ -28,7 +28,7 @@ export default function AdminShell({ children, email, theme }: { children: React
   }
   return <div className="admin-shell" data-menu={menu}>
     <aside className="admin-sidebar" id="admin-nav">
-      <div className="admin-brand"><Brand /><span className="admin-portal"><ShieldCheck size={14} /> Admin portal</span></div>
+      <div className="admin-brand"><BrandLogo /><span className="admin-portal"><ShieldCheck size={14} /> Admin portal</span></div>
       <nav aria-label="Administration">{Object.entries(adminSections).map(([id, { label, icon: Icon }]) =>
         <Link key={id} href={"/admin/" + id} aria-current={route === id ? "page" : undefined}
           onClick={() => { if (matchMedia("(max-width: 800px)").matches) setMenu("closed"); }}><Icon size={17} aria-hidden />{label}</Link>)}</nav>

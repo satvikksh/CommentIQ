@@ -1,13 +1,13 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { getPlatform } from "@/services/platform";
-import Brand from "@/components/layout/Brand";
+import BrandLogo from "@/components/layout/BrandLogo";
 
 export const metadata: Metadata = { title: "Terms & privacy" };
 export default async function Terms() {
   const { website } = await getPlatform();
   return <main id="main" className="site-width section-inner">
-    <div className="narrow stack"><Brand name={website.name} /><article className="panel stack">
+    <div className="narrow stack"><BrandLogo name={website.name} /><article className="panel stack">
       <h1>Terms of use and data handling</h1>
       {website.terms ? <section className="stack"><h2>Terms and conditions</h2><p className="whitespace-pre-wrap">{website.terms}</p></section> : <><h2>Use of CommentIQ</h2>
       <p className="leading-copy">Use CommentIQ to analyze YouTube videos and comments available through the YouTube Data API. Use reports and exports responsibly, with respect for the people whose comments appear in them. Review the original comments when using AI-generated insights to make decisions.</p>

@@ -107,8 +107,7 @@
 .skip-link { position: absolute; top: -5rem; left: 1rem; z-index: 100; background: var(--card); padding: .75rem; }
 .skip-link:focus { top: .5rem; }
 .brand { display: inline-flex; width: fit-content; align-items: center; gap: .55rem; color: var(--foreground); font-size: 1.2rem; font-weight: 750; letter-spacing: -.065em; white-space: nowrap; }
-.brand-icon { display: grid; place-items: center; width: 2rem; height: 2rem; border-radius: .48rem; background: var(--primary); color: #fff; }
-.brand-iq { color: var(--accent-ink); }
+.brand-icon { display: block; flex: none; width: 2.25rem; height: auto; aspect-ratio: 1; object-fit: contain; }
 .button { min-height: 2.55rem; display: inline-flex; justify-content: center; align-items: center; gap: .42rem; padding: .5rem .78rem; border: 1px solid var(--border); border-radius: .48rem; background: var(--card); color: var(--foreground); font-size: .86rem; font-weight: 650; line-height: 1.2; text-align: center; transition: background .15s, border-color .15s; }
 .button:hover:not(:disabled) { background: var(--muted); border-color: var(--muted-foreground); }
 .button.primary { background: var(--primary); color: #fff; border-color: var(--primary); }
@@ -229,6 +228,7 @@ input::placeholder { color: var(--muted-foreground); opacity: .82; }
   .hero-grid { gap: 1.5rem; }
 }
 @media (max-width: 670px) {
+  .brand-icon { width: 2rem; }
   .site-width, .faq { width: calc(100% - 2rem); }
   .hero-grid, .feature-grid, .report-grid { grid-template-columns: minmax(0, 1fr); }
   .preview-viz { min-height: 19rem; }

@@ -1,6 +1,6 @@
 import { headers } from "next/headers";
 import { Wrench } from "lucide-react";
-import Brand from "@/components/layout/Brand";
+import BrandLogo from "@/components/layout/BrandLogo";
 import { getPlatform } from "@/services/platform";
 
 export default async function PlatformTemplate({ children }: { children: React.ReactNode }) {
@@ -9,7 +9,7 @@ export default async function PlatformTemplate({ children }: { children: React.R
   const settings = await getPlatform();
   if (!settings.features.maintenance) return children;
   return <main id="main" className="site-width section-inner"><section className="narrow panel stack">
-    <Brand name={settings.website.name} /><Wrench size={24} aria-hidden />
+    <BrandLogo name={settings.website.name} /><Wrench size={24} aria-hidden />
     <h1>Scheduled maintenance</h1><p>{settings.maintenance.message}</p>
     {settings.maintenance.restoration && <p className="meta-line">{settings.maintenance.restoration}</p>}
   </section></main>;

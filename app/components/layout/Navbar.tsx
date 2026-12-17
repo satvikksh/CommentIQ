@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { ArrowUpRight, Menu } from "lucide-react";
 import { authClient } from "@/lib/auth/client";
-import Brand from "./Brand";
+import BrandLogo from "./BrandLogo";
 import { WalletBadge } from "@/components/billing/Wallet";
 import ThemeControl, { type Theme } from "./ThemeControl";
 
@@ -11,7 +11,7 @@ export default function Navbar({ theme = "system", registration = true, name }: 
   const { data } = authClient.useSession();
   return <header className="site-header">
     <div className="site-width site-nav">
-      <Brand name={name} />
+      <BrandLogo name={name} />
       <nav aria-label="Main navigation" className="desktop-site-nav">
         <Link href="/#features">Features</Link>
         <Link href="/#how-it-works">How it works</Link>

@@ -9,7 +9,7 @@ import { WalletBadge } from "@/components/billing/Wallet";
 import type { Platform } from "@/lib/platform-contract";
 import type { WalletBalance } from "@/lib/billing-contract";
 import { authClient } from "@/lib/auth/client";
-import Brand from "./Brand";
+import BrandLogo from "./BrandLogo";
 import ThemeControl, { type Theme } from "./ThemeControl";
 
 const links = [
@@ -63,7 +63,7 @@ export default function Workspace({ children, user, theme, wallet, features, nam
   return <div className={user ? "workspace has-sidebar" : "workspace"}>
     {user && <>
       <aside className="workspace-sidebar">
-        <Brand name={name} />{navigation}
+        <BrandLogo name={name} />{navigation}
         <div className="sidebar-account">
           {user.image?.startsWith("https://") && !failedImage ?
             <Image className="comment-avatar" src={user.image} alt="" width={32} height={32} unoptimized referrerPolicy="no-referrer" onError={() => setFailedImage(true)} /> :
@@ -72,14 +72,14 @@ export default function Workspace({ children, user, theme, wallet, features, nam
         </div>
       </aside>
       <dialog ref={menu} className="workspace-dialog" aria-label="Workspace menu">
-        <div className="flex items-center justify-between mb-3"><Brand name={name} /><button type="button" className="button icon" aria-label="Close navigation" onClick={() => menu.current?.close()}><X size={17} /></button></div>
+        <div className="flex items-center justify-between mb-3"><BrandLogo name={name} /><button type="button" className="button icon" aria-label="Close navigation" onClick={() => menu.current?.close()}><X size={17} /></button></div>
         {navigation}
       </dialog>
     </>}
     <div className="workspace-main">
       <header className="workspace-top">
         {user ? <><button type="button" className="button icon mobile-menu" aria-label="Open workspace navigation" aria-haspopup="dialog" onClick={() => menu.current?.showModal()}><Menu size={19} /></button>
-          <span className="workspace-name"><SlidersHorizontal size={15} aria-hidden="true" /> Workspace</span></> : <Brand name={name} />}
+          <span className="workspace-name"><SlidersHorizontal size={15} aria-hidden="true" /> Workspace</span></> : <BrandLogo name={name} />}
         <div className="flex items-center gap-2">
           {user && <WalletBadge initial={wallet} />}
           <ThemeControl initial={theme} />

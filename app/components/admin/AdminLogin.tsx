@@ -3,7 +3,7 @@
 import { Eye, EyeOff, ShieldCheck } from "lucide-react";
 import Link from "next/link";
 import { useState, useSyncExternalStore } from "react";
-import Brand from "@/components/layout/Brand";
+import BrandLogo from "@/components/layout/BrandLogo";
 import ThemeControl, { type Theme } from "@/components/layout/ThemeControl";
 import { adminFetch } from "./client";
 
@@ -31,7 +31,7 @@ export default function AdminLogin({ theme }: { theme: Theme }) {
   }
 
   return <main id="main" className="admin-login">
-    <div className="admin-login-top"><Brand /><ThemeControl initial={theme} /></div>
+    <div className="admin-login-top"><BrandLogo /><ThemeControl initial={theme} /></div>
     <section className="panel stack admin-login-card">
       <div className="admin-security-icon"><ShieldCheck size={25} aria-hidden /></div>
       <h1>Admin Portal</h1>
