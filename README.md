@@ -26,9 +26,10 @@ Configure the application in `.env.local` or through the deployment environment.
 | `PASSWORD_RESET_WEBHOOK_SECRET` | Optional Bearer token for the password-reset webhook |
 | `ANALYSIS_WORKER_SECRET` | Secret shared by the application and optional background worker |
 | `ANALYSIS_WORKER_URL` | Optional worker application origin. Defaults to `BETTER_AUTH_URL` |
+| `ANALYSIS_TRANSACTION_TIMEOUT_MS` | Optional MongoDB checkpoint transaction timeout. Defaults to 12,000 ms and accepts 6,000–15,000 ms |
 | `REPORT_PDF_FONT` | Optional server-local TTF or OTF path. Choose a font covering the scripts needed by PDF readers |
 
-Run `npm run dev` for local development. For a production process, use `npm run build` followed by `npm start`.
+Run `npm run dev` for local development. For a production process, use `npm run build` followed by `npm start`. The development and build commands generate Prisma Client from `app/prisma/schema.prisma` before launching Next.js. Restart an already-running development process after editing the Prisma schema so it loads the regenerated client.
 
 For local development on port 3001, set `BETTER_AUTH_URL=http://localhost:3001` in `.env.local` and restart with `npm run dev -- --port 3001`. Development also trusts `http://localhost:3000`. In production, set `BETTER_AUTH_URL` to the public HTTPS origin and add other exact origins through `BETTER_AUTH_TRUSTED_ORIGINS` only if needed.
 
@@ -117,11 +118,11 @@ Use [the admin setup and database rollout guide](docs/admin.md) to configure `/a
 
 ## How reports and quota work
 
-- Guests receive a signed HTTP-only browser cookie. MongoDB stores the counter and reservations. An atomic transaction reserves a slot and creates the idempotent job. An analysis consumes a slot only when collection has finished and every fetched comment has a valid category and sentiment. Failed jobs and incomplete classifications release it. A separate summary failure leaves the classified report available.
+- Guests receive a signed HTTP-only browser cookie. MongoDB stores the counter and reservations. An atomic transaction reserves a slot and creates the idempotent job. An analysis consumes a slot only when collection has finished and every fetched comment has valid labels for the enabled classification features. Failed jobs and incomplete classifications release it. A separate summary failure leaves the classified report available.
 - Signing up or logging in transfers eligible guest reports and active jobs to that account. Subsequent analyses are saved to its private history and subject to service rate limits. Signing out preserves the browser’s guest quota. Saved-report links open for the owning account.
-- Each YouTube page and AI batch is checkpointed. The processing page advances and polls the job. Run `npm run worker` alongside the app to keep progressing jobs when the browser closes. Multiple clients can poll safely because a lease protects each step. Interrupted steps can resume when their lease expires. Jobs time out after the configured period, which defaults to 24 hours, and release eligible reservations.
+- Each YouTube page and AI batch is checkpointed. Classification labels and the batch cursor commit in the same MongoDB transaction. The progress page reads the job with GET and advances it with PATCH when the stored retry or lease window ends. Active jobs return HTTP 202. Run `npm run worker` alongside the app to keep progressing jobs when the browser closes. Interrupted steps can resume when their lease expires. Jobs time out after the configured period, which defaults to 24 hours, and release eligible reservations.
 - YouTube metadata and comments retain separate public, fetched, and classified counts. The reply option includes publicly available replies within the same selected comment limit. OpenRouter receives comment IDs and text, with classifications validated and joined by ID. One primary category and independent sentiment are recorded per classified comment. Remaining rows stay available under Unclassified.
-- Counts come from the database. Summaries use classification totals and a bounded sample grouped by category. The explorer uses database pagination, independent filters, search by text or author, and stable sorting. CSV, Excel and JSON preserve multilingual text. CSV output prefixes spreadsheet-formula cells. PDF uses the configured font’s character coverage.
+- Counts come from the database. Summaries use the stored totals and evidence from every successfully classified comment. Partial classifications and failed summaries can be retried from the report without a wallet charge or guest attempt. [Classification and recovery guide](docs/classification.md) The explorer uses database pagination, independent filters, search by text or author, and stable sorting. CSV, Excel and JSON preserve multilingual text. CSV output prefixes spreadsheet-formula cells. PDF uses the configured font’s character coverage.
 
 ## Verification
 
@@ -133,12 +134,14 @@ npm run build
 
 The integration suite uses a disposable loopback MongoDB replica set with the database name `commentiq_qa`. Push the schema to that test database and run the production build before starting the suite. Provide its connection string via `COMMENTIQ_TEST_DATABASE_URL`. Optionally set `COMMENTIQ_TEST_CHROME` to your Chrome executable to run the browser checks. The suite starts its own test application and provider fixtures and uses unique account and job IDs.
 
+For MongoDB timeout and rollback tests, start the disposable replica set with `--setParameter enableTestCommands=1` and run the suite with `COMMENTIQ_TEST_MONGO_FAULTS=1`.
+
 ```sh
 COMMENTIQ_TEST_DATABASE_URL='mongodb://127.0.0.1:27971/commentiq_qa?replicaSet=commentiqQa' \
   npm run test:integration
 ```
 
-The tests exercise credential validation, sessions, account ownership, password-reset delivery through the test webhook, reset token consumption, guest reservations, retries, claim on signup, 10/100/500/1,000 comment workloads, replies, deduplication, multilingual text, category and sentiment filters, bookmarks, exports, and deletion. With Chrome configured, the suite also checks desktop, tablet, and phone layouts, theme persistence, the guest-quota dialog, filter controls, and workspace navigation.
+The tests exercise credential validation, sessions, account ownership, password-reset delivery through the test webhook, reset token consumption, guest reservations, retries, claim on signup, 10/50/100/500/1,000 comment workloads, replies, deduplication, multilingual text, category and sentiment filters, bookmarks, exports, and deletion. With Chrome configured, the suite also checks desktop, tablet, and phone layouts, theme persistence, the guest-quota dialog, filter controls, and workspace navigation.
 
 The rebuild passed lint, TypeScript, Prisma validation, the production build, and the integration suite on a temporary MongoDB replica set. Chrome checks passed at desktop, tablet, and mobile widths down to 320 pixels. Provider responses were controlled in the integration suite. The live YouTube check is recorded below.
 
@@ -155,7 +158,7 @@ The rebuild passed lint, TypeScript, Prisma validation, the production build, an
 
 ## Deployment status
 
-The supplied YouTube key returned HTTP 200 for live video metadata and a page of ten unique public comments with a continuation token. OpenRouter returned HTTP 401 for the supplied key. Its public catalog lists `openrouter/free`, while the supplied `qwen/qwen3-235b-a22b-2507:free` fallback is absent. Rotate the OpenRouter key and select a listed free fallback if you want a second model. Configure the password-reset email webhook for delivery in your environment. [OpenRouter model catalog](https://openrouter.ai/docs/api/api-reference/models/get-models)
+The supplied YouTube key returned HTTP 200 for live video metadata and a page of ten unique public comments with a continuation token. The classification guide describes the OpenRouter checks and configuration for deployment. Configure the password-reset email webhook for delivery in its environment. [Classification verification and rollout](docs/classification.md)
 
 Guest cookies identify a browser session. Clearing them or using another device creates a separate guest session. PDF Unicode display depends on font support. Report-ready notifications currently appear in the app. The existing email notifications preference is stored for deployments that add email delivery.
 

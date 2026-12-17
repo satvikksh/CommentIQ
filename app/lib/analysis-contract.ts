@@ -33,12 +33,21 @@ export const stages = {
   summary: "Generating AI summary",
   saving: "Saving results",
   completed: "Analysis completed",
+  partial: "Analysis partially completed",
   failed: "Analysis failed",
+  cancelled: "Analysis cancelled",
 } as const;
+
+export type AnalysisStatus = "PENDING" | "FETCHING_COMMENTS" | "CLASSIFYING" | "VALIDATING" | "GENERATING_SUMMARY" |
+  "COMPLETED" | "PARTIALLY_COMPLETED" | "RETRYING" | "FAILED" | "CANCELLED";
+
+export type AnalysisRetry = { code: string; message: string; httpStatus: number };
 
 export interface JobProgress {
   id: string;
   stage: keyof typeof stages;
+  status: AnalysisStatus;
+  progress: number;
   fetched: number;
   processed: number;
   classified: number;
@@ -49,5 +58,11 @@ export interface JobProgress {
   analysisId: string | null;
   error: string | null;
   retryInMs: number;
+  retryAttempts: number;
+  retryIssue: AnalysisRetry | null;
+  lastProcessedAt: string | null;
+  resumeAvailable: boolean;
+  summaryCovered: number;
+  recoveryMode: string | null;
 }
 

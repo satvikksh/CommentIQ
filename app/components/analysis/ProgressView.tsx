@@ -7,14 +7,15 @@ import { stages, type JobProgress } from "@/lib/analysis-contract";
 
 import { walletChangedEvent } from "@/lib/billing-contract";
 
-const ordered = Object.keys(stages).filter((key) => key !== "failed") as (keyof typeof stages)[];
+const ordered = Object.keys(stages).filter((key) => !["failed", "partial", "cancelled"].includes(key)) as (keyof typeof stages)[];
 
 export default function ProgressView({ jobId }: { jobId: string }) {
   const [job, setJob] = useState<JobProgress | null>(null);
   const [error, setError] = useState("");
-  const [retry, setRetry] = useState(0);
+  const [restart, setRestart] = useState({ resume: false });
   const [elapsed, setElapsed] = useState(0);
   const [cancelling, setCancelling] = useState(false);
+  const [resuming, setResuming] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -22,35 +23,51 @@ export default function ProgressView({ jobId }: { jobId: string }) {
     let failures = 0;
     const url = "/api/analyze?jobId=" + encodeURIComponent(jobId);
 
-    async function tick(method: "GET" | "PATCH") {
+    function schedule(method: "GET" | "PATCH", delay: number) {
+      timer = setTimeout(() => void tick(method), delay);
+    }
+
+    async function tick(method: "GET" | "PATCH", resume = false) {
       try {
-        const response = await fetch(url, { method, signal: controller.signal, cache: "no-store" });
-        const payload = await response.json();
+        const response = await fetch(resume ? url + "&resume=true" : url, {
+          method, cache: "no-store", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(method === "PATCH" ? 65_000 : 15_000)]),
+        });
+        const payload = await response.json().catch(() => null);
         if (controller.signal.aborted) return;
-        if (response.status === 404 || response.status === 401) {
-          setError(payload.error ?? "This analysis is unavailable.");
+        if (resume) setResuming(false);
+        if (!response.ok) {
+          if (payload?.resumeAvailable) {
+            schedule("GET", 0);
+            return;
+          }
+          setError(payload?.error ?? "Connection interrupted. Reconnecting to your saved analysis…");
+          if (payload?.retryable === false || [400, 401, 403, 404].includes(response.status)) return;
+          const headerDelay = Number(response.headers.get("Retry-After")) * 1000;
+          failures++;
+          schedule("GET", Math.max(headerDelay || 0, payload?.retryInMs ?? 0, Math.min(12_000, 700 * 2 ** failures)));
           return;
         }
-        if (!response.ok) throw new Error(payload.error);
+        if (!payload?.job) throw new Error("Job progress is unavailable.");
         const next = payload.job as JobProgress;
         setJob(next);
         setError("");
         failures = 0;
         if (next.finishedAt) window.dispatchEvent(new Event(walletChangedEvent));
-        else {
-          timer = setTimeout(() => void tick(next.retryInMs > 3500 ? "GET" : "PATCH"),
-            next.retryInMs > 3500 ? Math.min(next.retryInMs, 3500) : Math.max(140, next.retryInMs));
+        else if (!next.resumeAvailable) {
+          if (next.retryInMs > 3500) schedule("GET", Math.min(next.retryInMs, next.retryIssue ? 15_000 : 3500));
+          else schedule("PATCH", Math.max(200, next.retryInMs));
         }
       } catch {
         if (controller.signal.aborted) return;
+        if (resume) setResuming(false);
         setError("Connection interrupted. Reconnecting to your saved analysis…");
         failures++;
-        timer = setTimeout(() => void tick("GET"), Math.min(12_000, 700 * 2 ** failures));
+        schedule("GET", Math.min(12_000, 700 * 2 ** failures));
       }
     }
-    void tick("GET");
+    void tick(restart.resume ? "PATCH" : "GET", restart.resume);
     return () => { controller.abort(); clearTimeout(timer); };
-  }, [jobId, retry]);
+  }, [jobId, restart]);
 
   useEffect(() => {
     if (!job) return;
@@ -68,7 +85,7 @@ export default function ProgressView({ jobId }: { jobId: string }) {
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error ?? "Could not cancel this analysis.");
       setJob(payload.job);
-      setRetry((current) => current + 1);
+      setRestart({ resume: false });
       window.dispatchEvent(new Event(walletChangedEvent));
     } catch (error) {
       setError(error instanceof Error ? error.message : "Could not cancel this analysis.");
@@ -77,32 +94,39 @@ export default function ProgressView({ jobId }: { jobId: string }) {
     }
   }
 
-  const index = job ? ordered.indexOf(job.stage) : -1;
-  const loadingPercent = job && job.totalBatches > 0 && job.fetched ? Math.round(job.processed * 100 / job.fetched) : null;
+  const steps = job?.recoveryMode === "summary" ? ordered.slice(ordered.indexOf("summary")) :
+    job?.recoveryMode === "classification" ? ordered.slice(ordered.indexOf("preparing")) : ordered;
+  const index = job?.stage === "partial" ? steps.length : job ? steps.indexOf(job.stage) : -1;
+  const loadingPercent = job && job.totalBatches > 0 && job.fetched ? Math.round(job.classified * 100 / job.fetched) : null;
   return <section className="panel stack">
-    {error && <div role="status" className="notice danger flex flex-wrap justify-between items-center gap-2">{error}<button className="button" onClick={() => setRetry(retry + 1)}>Retry connection</button></div>}
+    {error && <div role="status" className="notice danger flex flex-wrap justify-between items-center gap-2">{error}<button className="button" onClick={() => setRestart({ resume: false })}>Retry connection</button></div>}
     {!job && !error && <div className="skeleton h-16" aria-label="Loading progress" aria-busy="true" />}
     {job && <>
       <div className="stack gap-2" aria-live="polite">
-        <h2>{stages[job.stage]}</h2>
+        <h2>{job.resumeAvailable ? "Analysis paused" : stages[job.stage]}</h2>
         <div className="meta-line">
           <span>{job.fetched.toLocaleString()} fetched</span>
           <span>{job.processed.toLocaleString()} processed</span>
           <span>{job.classified.toLocaleString()} classified</span>
+          {job.fetched > 0 && job.totalBatches > 0 && <span>{(job.fetched - job.classified).toLocaleString()} remaining</span>}
+          {job.summaryCovered > 0 && <span>{job.summaryCovered.toLocaleString()} reviewed for summary</span>}
           {job.totalBatches > 0 && <span>Batch {job.batch} of {job.totalBatches}</span>}
           <span>{Math.floor(elapsed / 60)}m {elapsed % 60}s elapsed</span>
         </div>
-        {loadingPercent !== null && <label className="field">Comment processing · {loadingPercent}%<progress className="progress-track" value={job.processed} max={job.fetched} /></label>}
+        {loadingPercent !== null && <label className="field">Classification coverage · {loadingPercent}%<progress className="progress-track" value={job.classified} max={job.fetched} /></label>}
       </div>
-      {job.error && <p className="notice danger">{job.error}</p>}
-      {job.stage !== "failed" && <ol className="stack gap-2">{ordered.map((key, position) => <li key={key} className={"flex items-center gap-2 text-sm " + (position > index ? "muted" : "")}>
+      {job.error && job.stage !== "cancelled" && <p className="notice danger">{job.error}</p>}
+      {job.resumeAvailable && <button type="button" className="button primary w-fit" disabled={resuming || cancelling}
+        onClick={() => { setResuming(true); setRestart({ resume: true }); }}>{resuming ? "Resuming…" : "Resume analysis"}</button>}
+      {!job.finishedAt && job.retryIssue && <p role="status" className="notice">{job.retryIssue.message} Your analysis will retry automatically.</p>}
+      {job.stage !== "failed" && job.stage !== "cancelled" && <ol className="stack gap-2">{steps.map((key, position) => <li key={key} className={"flex items-center gap-2 text-sm " + (position > index ? "muted" : "")}>
         {position < index || job.stage === "completed" ? <Check size={15} className="accent-text" /> :
           position === index ? <LoaderCircle size={15} className="accent-text motion-safe:animate-spin" /> : <Circle size={15} />}
         {stages[key]}
       </li>)}</ol>}
-      {job.stage === "completed" && job.analysisId && <Link className="button primary w-fit" href={"/results?analysisId=" + job.analysisId}>View results <ArrowRight size={16} /></Link>}
-      {!job.finishedAt && <button type="button" className="button subtle w-fit" onClick={() => void cancel()} disabled={cancelling}>{cancelling ? "Cancelling…" : "Cancel analysis"}</button>}
-      {job.stage === "failed" && <Link className="button w-fit" href="/analyze">Start a new analysis</Link>}
+      {(job.stage === "completed" || job.stage === "partial" || (job.stage === "failed" || job.stage === "cancelled") && job.recoveryMode) && job.analysisId && <Link className="button primary w-fit" href={"/results?analysisId=" + job.analysisId}>View results <ArrowRight size={16} /></Link>}
+      {!job.finishedAt && <button type="button" className="button subtle w-fit" onClick={() => void cancel()} disabled={cancelling || resuming}>{cancelling ? "Cancelling…" : "Cancel analysis"}</button>}
+      {(job.stage === "failed" || job.stage === "cancelled") && !job.recoveryMode && <Link className="button w-fit" href="/analyze">Start a new analysis</Link>}
     </>}
   </section>;
 }

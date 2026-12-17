@@ -4,17 +4,44 @@ export const youtubeId = "QaVideo1234";
 export const partialId = "QaParti1234";
 export const failedId = "QaFaild1234";
 export const repliesId = "QaReply1234";
+export const semanticId = "QaKinds1234";
+export const processingId = "QaSteps1234";
+export const semanticComments = [
+  ["What price did you pay for the laptop?", "questions", "Neutral"],
+  ["Bahut acchi video banayi hai bhai! 🔥", "positive", "Positive"],
+  ["आवाज़ बहुत धीमी है। अगले वीडियो में माइक के पास बोलिए।", "suggestions", "Negative"],
+  ["Great video! Please make a Python tutorial next.", "requests", "Positive"],
+  ["Promoting this fake giveaway: send money to claim a prize.", "spam", "Negative"],
+  ["Oh sure, five minutes of silence was exactly what I came here for.", "negative", "Negative"],
+  ["You're a worthless idiot and nobody wants to hear from you.", "toxic", "Negative"],
+  ["Le montage est excellent, merci pour ce tutoriel !", "positive", "Positive"],
+  ["The fan sounds like a plane looking for permission to land 😂", "funny", "Neutral"],
+  ["The video was uploaded on Tuesday.", "neutral", "Neutral"],
+];
 const stamp = "2026-01-01T08:00:00.000Z";
 
 export const mail = [];
 export const cashfreeOrders = new Map();
 let lostCreateResponse = false;
+let processingHook;
+export function setProcessingHook(hook) { processingHook = hook; }
 export const modelsUsed = new Set();
 export let classificationRequests = 0;
+export let repairPartial = false;
+export let rejectSummary = false;
+export function setRepairPartial(value) { repairPartial = value; }
+export function setRejectSummary(value) { rejectSummary = value; }
+export const recoveryClassificationInputs = [];
+export const youtubeRequests = new Map();
+export const summaries = [];
+export const evidenceCoverage = new Set();
 export function startFixtures(port) {
   let firstLimit = true;
   let firstInvalid = true;
   let firstReasoning = true;
+  let firstTruncation = true;
+  let firstDuplicate = true;
+  const faultedComments = new Set();
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
     const send = (data, status = 200) => {
@@ -35,14 +62,15 @@ export function startFixtures(port) {
         authorDisplayName: index === 1 ? "Fórmula" : "Viewer " + index,
         authorChannelId: { value: "user-" + index },
         authorProfileImageUrl: "https://yt3.ggpht.com/avatar",
-        textOriginal: index === 1 ? "  =Café 👋, 東京\nنسخة أصلية" :
+        textOriginal: video === semanticId ? semanticComments[index % semanticComments.length][0] : index === 1 ? "  =Café 👋, 東京\nنسخة أصلية" :
           index === 2 ? "long comment " + "時計 🙂 ".repeat(1000) : "What about automation? " + index,
-        textDisplay: "Changed display text", likeCount: index,
-        publishedAt: new Date(Date.parse(stamp) + index * 1000).toISOString(), updatedAt: stamp, parentId,
+        textDisplay: "Changed display text", likeCount: video === processingId && index === 0 ? -1 : index,
+        publishedAt: video === processingId && index === 0 ? "invalid-date" : new Date(Date.parse(stamp) + index * 1000).toISOString(), updatedAt: stamp, parentId,
       },
     });
     if (url.pathname.endsWith("/commentThreads")) {
       const id = url.searchParams.get("videoId");
+      youtubeRequests.set(id, (youtubeRequests.get(id) ?? 0) + 1);
       const start = Number(url.searchParams.get("pageToken") ?? 0);
       const size = Number(url.searchParams.get("maxResults"));
       const end = Math.min(start + size, id === repliesId ? 5 : 1200);
@@ -112,21 +140,61 @@ export function startFixtures(port) {
       const data = JSON.parse(payload.messages[1].content);
       const completion = (content) => send({ choices: [{ finish_reason: "stop", message: { content } }] });
       if (data === "Connection check") return completion(JSON.stringify({ ok: true }));
-      if (!data.comments) return completion(JSON.stringify({
-        summary: "Viewers asked about automation.", trendingTopics: ["Automation"], praise: [], complaints: [],
+      if (data.task === "collect" || data.task === "combine") {
+        for (const { text } of data.comments ?? []) evidenceCoverage.add(text);
+        return completion(JSON.stringify({ notes: data.task === "collect" ?
+          ["Viewers asked about automation.", "Evidence spans " + data.comments.length + " comments."] :
+          ["Viewers across the supplied groups asked about automation."] }));
+      }
+      if (data.task === "summary") {
+        if (rejectSummary) return send({ choices: [{ finish_reason: "stop", message: { content: null, reasoning: "No final response" } }] });
+        summaries.push(data);
+        return completion(JSON.stringify({
+        summary: "Viewers asked about automation.", trendingTopics: ["Automation"], praise: [], criticism: [], complaints: [],
         questions: ["What about automation?"], suggestions: [], featureRequests: [], bugReports: [],
         spam: [], userIntent: [], actionableInsights: ["Address automation in the next video."], keywords: ["automation"],
       }));
+      }
+      if (data.comments[0]?.id.startsWith(processingId + "_")) {
+        const fault = await processingHook?.(data, payload.model, res);
+        if (res.headersSent) return;
+        if (fault) return send(fault.body ?? {}, fault.status);
+        return completion(JSON.stringify({ classifications: data.comments.map(({ id }) => ({
+          id, category: "questions", sentiment: "neutral", language: "en", tags: ["automation"],
+        })) }));
+      }
       classificationRequests++;
-      if (firstLimit) { firstLimit = false; res.setHeader("Retry-After", "1"); return send({}, 429); }
-      if (firstInvalid) { firstInvalid = false; return completion("{bad json"); }
-      if (firstReasoning && classificationRequests >= 5) { firstReasoning = false; return send({ choices: [{ finish_reason: "stop", message: { content: null, reasoning: "No final response" } }] }); }
+      const markFault = () => data.comments.forEach(({ id }) => faultedComments.add(id));
+      const freshBatch = data.comments.every(({ id }) => !faultedComments.has(id));
+      if (firstLimit) { firstLimit = false; markFault(); res.setHeader("Retry-After", "1"); return send({}, 429); }
+      if (firstInvalid) { firstInvalid = false; markFault(); return completion("{bad json"); }
+      if (firstReasoning && freshBatch && classificationRequests >= 5) {
+        firstReasoning = false;
+        markFault();
+        return send({ choices: [{ finish_reason: "stop", message: { content: null, reasoning: "No final response" } }] });
+      }
+      if (firstTruncation && freshBatch && data.comments.length >= 4) {
+        firstTruncation = false;
+        markFault();
+        return send({ choices: [{ finish_reason: "length", message: { content: "{incomplete" } }] });
+      }
+      if (repairPartial) recoveryClassificationInputs.push(...data.comments.map(({ id }) => id));
       const configured = payload.response_format?.json_schema?.schema?.properties?.classifications?.items?.properties?.category?.enum ?? [];
-      const rows = data.comments.filter(({ id }) => id !== partialId + "_0").map(({ id }) => ({
-        id, category: configured.includes("technical-review") ? "technical-review" : id.endsWith("_1") ? "requests" : "questions",
-        sentiment: id.endsWith("_1") ? "Positive" : "Negative",
-        tags: ["automation"], language: data.language ? "en" : "",
-      }));
+      const rows = data.comments.filter(({ id }) => repairPartial || id !== partialId + "_0").map(({ id }) => {
+        if (id.startsWith(semanticId + "_")) {
+          const [, category, sentiment] = semanticComments[Number(id.split("_").at(-1)) % semanticComments.length];
+          return { id, category, sentiment: sentiment.toLowerCase() };
+        }
+        return { id, category: configured.includes("technical-review") ? "technical-review" : id.endsWith("_1") ? "requests" : "questions",
+        sentiment: id.endsWith("_1") ? "positive" : "negative",
+        tags: ["automation"], language: data.language ? "en" : "" };
+      });
+      if (firstDuplicate && freshBatch && rows.length >= 3) {
+        firstDuplicate = false;
+        markFault();
+        rows.push({ ...rows[0], category: "invalid-category" });
+        rows[1] = { ...rows[1], category: "invalid-category" };
+      }
       return completion(JSON.stringify({ classifications: [...rows, { id: "foreign-id", category: "spam", sentiment: "Neutral", tags: [], language: "" }] }));
     }
     return send({}, 404);

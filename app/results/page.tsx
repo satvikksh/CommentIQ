@@ -1,8 +1,9 @@
 import type { Metadata } from "next";
 import Image from "next/image";
 import Link from "next/link";
-import { ArrowUpRight, Play } from "lucide-react";
+import { ArrowUpRight, ChartNoAxesCombined, Lightbulb, MessageSquare, Play, Sparkles } from "lucide-react";
 import Workbench from "@/components/layout/Workbench";
+import RetryAnalysis from "@/components/analysis/RetryAnalysis";
 import ResultsExplorer from "@/components/analysis/ResultsExplorer";
 import { SentimentBars } from "@/components/dashboard/ReportCharts";
 import { reportOwner } from "@/lib/auth/report-owner";
@@ -20,7 +21,7 @@ type Snapshot = {
 };
 
 const sections = [
-  ["trendingTopics", "Discussion topics"], ["praise", "Positive highlights"], ["complaints", "Common complaints"],
+  ["trendingTopics", "Discussion topics"], ["praise", "Positive highlights"], ["criticism", "Negative highlights"], ["complaints", "Common complaints"],
   ["questions", "Frequently asked questions"], ["suggestions", "Suggestions"], ["featureRequests", "Feature requests"],
   ["bugReports", "Reported bugs"], ["userIntent", "Audience expectations"], ["actionableInsights", "Creator next steps"],
   ["spam", "Spam signals"], ["keywords", "Keywords"],
@@ -51,6 +52,7 @@ export default async function ResultsPage({ searchParams }: { searchParams: Prom
   const metadata = (report.aiMetadata ?? {}) as Record<string, unknown>;
   const video = { ...report.video, ...report.videoSnapshot as Snapshot | null };
   const unclassified = metrics.fetched - metrics.classified;
+  const canRetry = platform.features.analysis && !platform.features.maintenance;
   const coverage = metrics.fetched ? Math.round(metrics.classified * 1000 / metrics.fetched) / 10 : 0;
   const sentimentTotal = Object.values(metrics.sentimentCounts).reduce((a, b) => a + b, 0);
   const totals = [
@@ -78,24 +80,37 @@ export default async function ResultsPage({ searchParams }: { searchParams: Prom
       </div>
       <div className="stats-grid">{totals.map(([label, value]) => <div key={label} className="stat-box"><div className="stat-value">{value?.toLocaleString() ?? "—"}</div><p className="meta-line">{label}</p></div>)}</div>
       {typeof metadata.collectionIssue === "string" && <p className="notice danger">Comment collection ended early. {metadata.collectionIssue}</p>}
-      {(access.categories || access.sentiment) && unclassified > 0 && <p className="notice">{unclassified.toLocaleString()} {unclassified === 1 ? "comment is" : "comments are"} missing a category or sentiment. All fetched comments are available below. {typeof metadata.classificationIssue === "string" ? metadata.classificationIssue : ""}</p>}
+      {(access.categories || access.sentiment) && unclassified > 0 && <div className="notice stack gap-2">
+        <p>{unclassified.toLocaleString()} {unclassified === 1 ? "comment remains" : "comments remain"} unclassified. All fetched comments are available below. {typeof metadata.classificationIssue === "string" ? metadata.classificationIssue : ""}</p>
+        {canRetry && !report.recoveryJobId && <RetryAnalysis analysisId={report.id} mode="classification" label="Retry unclassified comments" />}
+      </div>}
+      {report.recoveryJobId && <Link className="button w-fit" href={"/processing?jobId=" + report.recoveryJobId}>View retry progress</Link>}
     </section>
     {(access.summary || access.sentiment) && <div className="report-grid">
       {access.summary && <section className="panel stack">
-        <div className="flex items-center justify-between flex-wrap gap-2"><h2>AI summary</h2>{report.overallSentiment && <span className={"pill " + report.overallSentiment.toLowerCase()}>{report.overallSentiment} audience sentiment</span>}</div>
-        <p className="comment-text">{report.summary ?? "An AI summary is currently unavailable for this report."}</p>
-        {typeof metadata.summarySampleSize === "number" && <p className="meta-line">Generated from classification totals and {metadata.summarySampleSize} sampled comments.</p>}
-        {sections.map(([key, title]) => {
+        <div className="flex items-center justify-between flex-wrap gap-2"><h2 className="flex items-center gap-2"><Sparkles size={20} aria-hidden /> AI summary</h2>{report.overallSentiment && <span className={"pill " + report.overallSentiment.toLowerCase()}>{report.overallSentiment} audience sentiment</span>}</div>
+        {report.summary && <p className="comment-text">{report.summary}</p>}
+        {typeof metadata.summaryEvidenceCount === "number" && <p className="meta-line">Based on {metadata.summaryEvidenceCount.toLocaleString()} of {metrics.fetched.toLocaleString()} fetched comments and the stored totals.</p>}
+        {typeof metadata.summarySampleSize === "number" && <p className="meta-line">This earlier summary used a sample of {metadata.summarySampleSize} comments.</p>}
+        {typeof metadata.summaryIssue === "string" && <p className="notice danger">{metadata.summaryIssue}</p>}
+        {canRetry && !report.recoveryJobId && (metrics.classified > 0 || !platform.features.categorization && !platform.features.sentiment && metrics.fetched > 0) &&
+          (!report.summary || typeof metadata.summaryEvidenceCount !== "number" || typeof metadata.summaryIssue === "string" ||
+          (metrics.classified > 0 && metadata.summaryEvidenceCount !== metrics.classified)) &&
+          <RetryAnalysis analysisId={report.id} mode="summary" label={report.summary ? "Rebuild AI summary" : "Retry AI summary"} />}
+        {!report.summary && !metadata.summaryIssue && !metrics.classified && <p className="muted">Classify the comments to generate a summary.</p>}
+        <div className="grid gap-2 sm:grid-cols-2">{sections.map(([key, title]) => {
           const values = metadata[key];
           const items = Array.isArray(values) ? values.filter((value): value is string => typeof value === "string" && Boolean(value.trim())) : [];
           if (!items.length) return null;
-          return <details key={key} className="border-t pt-2 text-sm"><summary className="font-semibold">{title}</summary><ul className="list-disc pl-5 mt-2 stack gap-1 muted">
+          const Icon = key === "actionableInsights" || key === "suggestions" ? Lightbulb : MessageSquare;
+          return <details key={key} className="rounded-md border p-3 text-sm">
+            <summary className="font-semibold"><Icon className="mr-1 inline-block" size={14} aria-hidden /> {title}</summary><ul className="list-disc pl-5 mt-2 stack gap-1 muted">
             {items.map((item, index) => <li key={index}>{item}</li>)}
           </ul></details>;
-        })}
+        })}</div>
       </section>}
       {access.sentiment && <section className="panel stack">
-        <h2>Sentiment</h2><SentimentBars counts={metrics.sentimentCounts} />
+        <h2 className="flex items-center gap-2"><ChartNoAxesCombined size={20} aria-hidden /> Audience sentiment</h2><SentimentBars counts={metrics.sentimentCounts} />
         <dl className="stack gap-2">{Object.entries(metrics.sentimentCounts).map(([label, value]) => <div key={label} className="list-row">
           <dt className={"pill " + label.toLowerCase()}>{label}</dt><dd className="meta-line">{value.toLocaleString()} · {sentimentTotal ? Math.round(value * 1000 / sentimentTotal) / 10 : 0}%</dd>
         </div>)}

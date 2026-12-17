@@ -14,7 +14,7 @@ export function getOpenRouterConfig(settings: Platform["ai"] = platformDefaults(
 }
 
 export class OpenRouterError extends Error {
-  constructor(message: string, readonly status: number, readonly retryMs = 0) {
+  constructor(message: string, readonly status: number, readonly retryMs = 0, readonly kind = "provider") {
     super(message);
     this.name = "OpenRouterError";
   }

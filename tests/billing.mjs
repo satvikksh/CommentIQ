@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
-import { cashfreeOrders, failedId, partialId, youtubeId } from "./fixtures.mjs";
+import { cashfreeOrders, failedId, partialId, setRepairPartial, youtubeId } from "./fixtures.mjs";
 
 const call = (client, route, body) => client.json(route, { method: "POST", body });
 const balance = async (client) => (await client.json("/api/tokens/balance")).data;
@@ -55,6 +55,15 @@ export async function billingChecks({ Client, prisma, finish, base, adminId, adm
   const incomplete = await user.start(partialId, 11);
   assert.equal((await finish(user, incomplete.job.id)).classified, 10);
   assert.equal((await balance(user)).availableBalance, 99);
+  const original = await prisma.analysisJob.findUniqueOrThrow({ where: { id: incomplete.job.id } });
+  setRepairPartial(true);
+  try {
+    const recovery = await call(user, "/api/analyze/recovery", { analysisId: original.analysisId, mode: "classification" });
+    assert.equal(recovery.status, 202, JSON.stringify(recovery));
+    assert.equal((await finish(user, recovery.job.id)).classified, 11);
+    assert.equal((await balance(user)).availableBalance, 99);
+    assert.equal((await balance(user)).totalConsumedTokens, 1);
+  } finally { setRepairPartial(false); }
 
   const debit = { action: "adjust", userId, delta: -98, confirmed: true, reason: "QA balance adjustment", requestKey: randomUUID() };
   assert.equal((await call(admin, "/api/admin/billing", debit)).data.availableBalance, 1);
@@ -64,7 +73,7 @@ export async function billingChecks({ Client, prisma, finish, base, adminId, adm
   assert.deepEqual(race.map(({ status }) => status).sort(), [202, 402]);
   const held = race.find(({ status }) => status === 202).job.id;
   assert.equal((await user.start(youtubeId, 16)).code, "INSUFFICIENT_TOKENS");
-  assert.equal((await user.json("/api/analyze?jobId=" + held, { method: "DELETE" })).job.stage, "failed");
+  assert.equal((await user.json("/api/analyze?jobId=" + held, { method: "DELETE" })).job.status, "CANCELLED");
   assert.equal((await balance(user)).availableBalance, 1);
   const abandoned = await user.start(youtubeId, 16);
   await prisma.analysisJob.update({ where: { id: abandoned.job.id }, data: { expiresAt: new Date(0), nextRunAt: new Date(0) } });

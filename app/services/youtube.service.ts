@@ -1,4 +1,4 @@
-import { prisma } from "@/lib/prisma";
+import { analysisPrisma as prisma } from "@/lib/analysis-database";
 import { getVideo } from "@/lib/youtube/getVideo";
 
 export async function ensureVideoRecord(video: Awaited<ReturnType<typeof getVideo>>) {

@@ -149,6 +149,7 @@ model Analysis {
   user             User?             @relation(fields: [userId], references: [id], onDelete: Cascade)
   guestId          String?
   classifiedCount  Int?
+  recoveryJobId    String?
   requestedLimit   Int?
   requestOptions   Json?
   videoSnapshot    Json?
@@ -281,6 +282,9 @@ model AnalysisJob {
   tokenHolds           Json?
   configuration        Json?
   configurationVersion Int?
+  recoveryMode         String?
+  summaryWork          Json?
+  aiModelOffset        Int?
   deadlineAt           DateTime?
   videoId              String
   maxResults           Int
@@ -302,6 +306,9 @@ model AnalysisJob {
   batches              Int[]
   attempt              Int       @default(0)
   providerIssue        String?
+  retryIssue           Json?
+  databaseAttempts     Int?
+  lastProcessedAt      DateTime?
   error                String?
   lease                String?
   nextRunAt            DateTime  @default(now())

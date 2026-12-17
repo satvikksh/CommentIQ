@@ -3,14 +3,15 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
-    "build": "next build",
+    "dev": "npm run prisma:generate && next dev",
+    "build": "npm run prisma:generate && next build",
     "start": "next start",
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
     "test:integration": "node tests/integration.mjs",
     "worker": "node --env-file-if-exists=.env.local scripts/analysis-worker.mjs",
-    "postinstall": "prisma generate --schema app/prisma/schema.prisma"
+    "prisma:generate": "prisma generate --schema app/prisma/schema.prisma",
+    "postinstall": "npm run prisma:generate"
   },
   "dependencies": {
     "@better-auth/prisma-adapter": "^1.6.23",

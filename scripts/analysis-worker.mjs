@@ -20,9 +20,15 @@ while (!shutdown.signal.aborted) {
     if (response.status === 401 || response.status === 403 || response.status === 404) {
       throw new Error("Worker authorization or endpoint configuration was rejected.");
     }
-    if (!response.ok) throw new Error("Worker request failed with HTTP " + response.status);
-    const { worked } = await response.json();
-    if (worked) delay = 100;
+    if (!response.ok) {
+      const failure = await response.json().catch(() => null);
+      const retryAfter = Number(response.headers.get("Retry-After")) * 1000;
+      delay = failure?.jobId ? 1500 : Math.max(5000, retryAfter || 0, failure?.retryInMs ?? 0);
+      console.error("Worker request failed with HTTP " + response.status, failure?.code ?? "");
+    } else {
+      const { worked } = await response.json();
+      if (worked) delay = 200;
+    }
   } catch (error) {
     if (shutdown.signal.aborted) break;
     console.error(error instanceof Error ? error.message : "Worker request failed.");

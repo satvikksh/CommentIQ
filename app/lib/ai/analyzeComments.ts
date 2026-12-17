@@ -1,80 +1,148 @@
 import { z } from "zod";
-import { chatWithAI } from "../openrouter/chat";
-import { getOpenRouterConfig } from "../openrouter/client";
-import { classificationInstructions, summaryInstructions } from "./prompt";
-import { classificationSchema, summarySchema, type Classification } from "./schema";
+import { chatWithAI, getAvailableModels, type OpenRouterModel } from "../openrouter/chat";
+import { getOpenRouterConfig, OpenRouterError } from "../openrouter/client";
+import { classificationInstructions, evidenceInstructions, summaryInstructions } from "./prompt";
+import { classificationSchema, evidenceSchema, summarySchema } from "./schema";
+import { sentiments, type Sentiment } from "../analysis-contract";
 import type { Platform } from "../platform-contract";
+import { analysisDebug } from "./diagnostics";
+
+type InputComment = { id: string; text: string };
+type Classification = { category: string; sentiment: Sentiment; tags: string[]; language: string };
+export type BatchResult = { matches: Map<string, Classification>; issue?: OpenRouterError; model?: number };
 
 function formatSchema(schema: z.ZodType) {
   const { $schema, ...format } = z.toJSONSchema(schema);
   void $schema;
   return format;
 }
-const summaryFormat = formatSchema(summarySchema);
 
-export function planCommentBatches(lengths: number[], context: number, maximum = 30, adaptive = true) {
-  const budget = adaptive ? Math.max(1200, Math.min(18_000, context - 8000)) : Math.max(1200, context - 5500);
+const summaryFormat = formatSchema(summarySchema);
+const evidenceFormat = formatSchema(evidenceSchema);
+export const encodedSize = (data: unknown) => Buffer.byteLength(JSON.stringify(data));
+const routerContext = 16_000;
+
+function enabledCategories(settings: Platform) {
+  return settings.categories.filter(({ active, archived, id }) => active && !archived && id !== "unclassified")
+    .sort((a, b) => a.order - b.order).map(({ id, description, instruction }) => ({ id, guidance: instruction || description }));
+}
+
+export function modelLimits(models: OpenRouterModel[], output: number) {
+  const context = Math.min(...models.map((model) => model.id === "openrouter/free" ? routerContext : model.context_length));
+  const completion = Math.min(output, ...models.map((model) => model.top_provider?.max_completion_tokens || output), Math.floor(context * 0.4));
+  return { context, completion };
+}
+
+function classificationContract(settings: Platform, language: boolean, tags: boolean) {
+  const categories = settings.features.categorization ? enabledCategories(settings) : [{ id: "other", guidance: "Category classification is disabled" }];
+  const categoryIds = categories.map(({ id }) => id);
+  const sentimentIds = settings.features.sentiment ? sentiments : ["Neutral"];
+  const row = z.object({
+    id: z.string(), category: z.enum(categoryIds), sentiment: z.enum(sentimentIds),
+    ...(language && { language: z.string() }),
+    ...(tags && { tags: z.array(z.string()) }),
+  });
+  const schema = formatSchema(z.object({ classifications: z.array(row) }));
+  const instructions = [
+    classificationInstructions,
+    "Allowed categories in precedence order: " + JSON.stringify(categories),
+    "For sentiment use one of: " + sentimentIds.join(", "),
+    ...(language ? ["Use a short ISO language code or an empty string when uncertain."] : []),
+    ...(tags ? ["Include up to two short semantic tags or an empty array."] : []),
+  ].join("\n");
+  return { instructions, schema, categoryIds, sentimentIds };
+}
+
+export function planCommentBatches(comments: string[], settings: Platform, models: OpenRouterModel[], language: boolean, tags: boolean) {
+  const { context, completion } = modelLimits(models, settings.ai.output);
+  const contract = classificationContract(settings, language, tags);
+  const maximum = Math.max(1, Math.min(settings.ai.batch, Math.floor((completion - 600) / (tags ? 115 : 80))));
+  const budget = Math.max(1000, Math.min(settings.ai.adaptive ? 20_000 : 64_000,
+    context - completion - encodedSize(contract.instructions) - encodedSize(contract.schema) - 512));
   const batches: number[] = [];
-  let runningBytes = 0;
-  let currentSize = 0;
-  for (const length of lengths) {
-    if (currentSize && (currentSize >= maximum || runningBytes + length > budget)) {
-      batches.push(currentSize);
-      currentSize = 0;
-      runningBytes = 0;
+  let bytes = 0, size = 0;
+  for (const comment of comments) {
+    const length = encodedSize(comment) + 70;
+    if (size && (size >= maximum || bytes + length > budget)) {
+      batches.push(size);
+      bytes = 0; size = 0;
     }
-    runningBytes += length;
-    currentSize += 1;
+    bytes += length; size++;
   }
-  if (currentSize) batches.push(currentSize);
+  if (size) batches.push(size);
   return batches;
 }
 
-export function validateClassifications(raw: unknown, ids: string[], schema: z.ZodType<Classification> = classificationSchema) {
+function validateClassifications(raw: unknown, input: InputComment[], contract: ReturnType<typeof classificationContract>) {
   const rows = z.object({ classifications: z.array(z.unknown()) }).safeParse(raw);
-  const allowed = new Set(ids);
-  const found = new Map<string, Classification>();
-  const seen = new Set<string>();
-  if (!rows.success) return found;
+  const ids = new Set(input.map(({ id }) => id));
+  const categories = new Map(contract.categoryIds.map((id) => [id.toLowerCase(), id]));
+  const matches = new Map<string, Classification>();
+  const seen = new Set<string>(), invalidCategories = new Set<string>();
+  let unknownIds = 0;
+  if (!rows.success) throw new OpenRouterError("OpenRouter returned an invalid classification response.", 502, 0, "invalid_schema");
   for (const row of rows.data.classifications) {
-    const parsed = schema.safeParse(row);
-    if (!parsed.success || !allowed.has(parsed.data.id)) continue;
-    const { id } = parsed.data;
-    if (seen.has(id)) found.delete(id);
-    else found.set(id, parsed.data);
-    seen.add(id);
+    if (!row || typeof row !== "object" || !("id" in row) || typeof row.id !== "string") continue;
+    if (!ids.has(row.id)) { unknownIds++; continue; }
+    if (seen.has(row.id)) { matches.delete(row.id); continue; }
+    seen.add(row.id);
+    const result = classificationSchema.safeParse(row);
+    if (!result.success) continue;
+    const category = categories.get(result.data.category.trim().toLowerCase());
+    const sentiment = sentiments.find((value) => contract.sentimentIds.includes(value) && value.toLowerCase() === result.data.sentiment.trim().toLowerCase());
+    if (!category) {
+      invalidCategories.add(/^[a-z][a-z0-9_-]{0,39}$/i.test(result.data.category) ? result.data.category : "(invalid format)");
+    }
+    if (category && sentiment) matches.set(row.id, { category, sentiment, tags: result.data.tags ?? [], language: result.data.language ?? "" });
   }
-  return found;
+  return { matches, returned: rows.data.classifications.length, unknownIds, invalidCategories: [...invalidCategories] };
 }
 
-export async function analyzeComments(comments: { id: string; text: string }[], attempt: number, language: boolean, settings: Platform) {
-  const definition = settings.categories.filter((item) => item.active && !item.archived && item.id !== "unclassified").sort((a, b) => a.order - b.order);
-  const schema: z.ZodType<Classification> = classificationSchema.extend({
-    category: z.enum(settings.features.categorization ? definition.map(({ id }) => id) : ["other"]),
-    sentiment: settings.features.sentiment ? classificationSchema.shape.sentiment : z.literal("Neutral"),
-  });
-  const concurrent = Math.min(settings.ai.concurrent, comments.length || 1);
-  const length = Math.ceil(comments.length / concurrent);
-  const groups = Array.from({ length: concurrent }, (_, index) => comments.slice(index * length, (index + 1) * length)).filter((part) => part.length);
-  const instructions = classificationInstructions + "\nUse only the configured categories in this precedence order: " +
-    definition.map(({ id, description, instruction }) => id + ": " + (instruction || description)).join("; ") +
-    (!settings.features.categorization ? "\nUse other for every category." : "") +
-    (!settings.features.sentiment ? "\nReturn Neutral in the sentiment field because sentiment is disabled." : "");
+export async function analyzeComments(comments: InputComment[], attempt: number, language: boolean, tags: boolean, settings: Platform,
+  preferredModel: number): Promise<BatchResult> {
+  if (!comments.length) return { matches: new Map() };
+  const config = getOpenRouterConfig(settings.ai);
+  const models = await getAvailableModels(config);
+  const { completion } = modelLimits(models, settings.ai.output);
+  const contract = classificationContract(settings, language, tags);
+  const length = Math.ceil(comments.length / settings.ai.concurrent);
+  const groups = Array.from({ length: Math.ceil(comments.length / length) }, (_, index) => comments.slice(index * length, (index + 1) * length));
   const batches = await Promise.allSettled(groups.map(async (part) => {
     const raw = await chatWithAI({
-      instructions, data: { comments: part, language }, schema: formatSchema(z.object({ classifications: z.array(schema) })),
-      attempt, outputTokens: Math.min(settings.ai.output, Math.max(1800, part.length * 190)), config: getOpenRouterConfig(settings.ai),
+      instructions: contract.instructions, data: { comments: part, language }, schema: contract.schema,
+      attempt, outputTokens: Math.min(completion, Math.max(1800, 600 + part.length * (tags ? 115 : 80))), config, purpose: "classification", preferredModel,
     });
-    return validateClassifications(raw, part.map(({ id }) => id), schema);
+    const result = validateClassifications(raw, part, contract);
+    analysisDebug("classification response", {
+      attempt: attempt + 1, input: part.length, returned: result.returned, valid: result.matches.size,
+      unknownIds: result.unknownIds, missing: part.length - result.matches.size, invalidCategories: result.invalidCategories.length,
+    });
+    return result.matches;
   }));
-  const successful = batches.flatMap((item) => item.status === "fulfilled" ? [...item.value] : []);
-  const failure = batches.find((item) => item.status === "rejected");
-  if (!successful.length && failure) throw failure.reason;
-  return new Map(successful);
+  const matches = new Map(batches.flatMap((batch) => batch.status === "fulfilled" ? [...batch.value] : []));
+  const errors = batches.flatMap((batch) => batch.status === "rejected" ? [batch.reason] : []);
+  const unexpected = errors.find((error) => !(error instanceof OpenRouterError));
+  if (unexpected) throw unexpected;
+  const selected = errors.find((error) => error.status === 401 && error.kind !== "provider_auth") ??
+    errors.find((error) => error.status === 429) ?? errors.find((error) => error.kind === "truncated") ?? errors[0];
+  const issue = selected && new OpenRouterError(selected.message, selected.status,
+    Math.max(...errors.map((error) => error.retryMs)), selected.kind);
+  return { matches, issue, model: matches.size ? (Math.min(preferredModel, models.length - 1) + attempt) % models.length : undefined };
 }
 
-export async function summarizeComments(data: unknown, attempt: number, settings: Platform["ai"]) {
+export async function summarizeEvidence(data: unknown, attempt: number, settings: Platform["ai"], output: number, preferredModel: number) {
+  const raw = await chatWithAI({ instructions: evidenceInstructions, data, schema: evidenceFormat, attempt,
+    outputTokens: Math.min(output, 1500), config: getOpenRouterConfig(settings), purpose: "summary evidence", preferredModel });
+  return evidenceSchema.parse(raw).notes;
+}
+
+export async function summarizeComments(data: unknown, attempt: number, settings: Platform["ai"], output: number, preferredModel: number) {
   const raw = await chatWithAI({ instructions: summaryInstructions, data, schema: summaryFormat, attempt,
-    outputTokens: Math.min(settings.output, 3400), config: getOpenRouterConfig(settings) });
-  return summarySchema.parse(raw);
+    outputTokens: Math.min(output, 3800), config: getOpenRouterConfig(settings), purpose: "summary synthesis", preferredModel });
+  const parsed = summarySchema.safeParse(raw);
+  if (parsed.success) return parsed.data;
+  // Some non-structured models omit optional sections. The overview remains mandatory.
+  const optional = summarySchema.partial().required({ summary: true }).parse(raw);
+  return summarySchema.parse({ trendingTopics: [], praise: [], criticism: [], complaints: [], questions: [], suggestions: [],
+    featureRequests: [], bugReports: [], spam: [], userIntent: [], actionableInsights: [], keywords: [], ...optional });
 }

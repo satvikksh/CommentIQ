@@ -67,7 +67,12 @@ export default function ResultsExplorer({ id, videoId, signedIn, categoryCounts,
   return <>
     {access.categories && <section className="panel stack" aria-labelledby="categories-heading">
       <h2 id="categories-heading">Comment categories</h2>
-      <div className="catalog-grid">{names.map((name) => {
+      <div className="catalog-grid">
+        {access.filtering && <button className="catalog-button" type="button" onClick={() => openCategory("")} aria-pressed={!filters.category}>
+          <span className="pill"><FolderOpen size={13} aria-hidden /> All comments</span>
+          <span className="meta-line">{(categoryCounts.reduce((sum, row) => sum + row.count, 0) + uncategorized).toLocaleString()}</span>
+        </button>}
+        {names.map((name) => {
         const count = counts.get(name) ?? 0;
         const ratio = name !== "unclassified" && classified ? Math.round(count * 100 / classified) + "%" : "";
         const definition = byCategory.get(name);
@@ -99,7 +104,7 @@ export default function ResultsExplorer({ id, videoId, signedIn, categoryCounts,
         <>
           <p className="meta-line" role="status">{current.total.toLocaleString()} matching {current.total === 1 ? "comment" : "comments"}</p>
           {current.comments.length ? <div>{current.comments.map((comment) => <CommentCard key={comment.id} comment={comment} analysisId={id} videoId={videoId} signedIn={signedIn} allowBookmark={access.bookmarks} showCategory={access.categories} showSentiment={access.sentiment}
-            definition={comment.category ? byCategory.get(comment.category) : undefined} />)}</div> :
+            definition={comment.category ? byCategory.get(comment.category.toLowerCase()) : undefined} />)}</div> :
             <p className="notice">No comments match these filters.</p>}
           {current.total > pageSize && <nav className="flex items-center flex-wrap gap-2" aria-label="Comment pagination">
             <button className="button" type="button" disabled={page <= 1} onClick={() => setPage(page - 1)}>Previous</button>

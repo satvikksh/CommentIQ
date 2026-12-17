@@ -55,6 +55,7 @@ export function visibleReport<T extends Awaited<ReturnType<typeof getOwnedReport
     summary: access.summary ? report.summary : null,
     aiMetadata: access.summary && access.sentiment ? report.aiMetadata : {
       collectionIssue: metadata?.collectionIssue ?? null, classificationIssue: metadata?.classificationIssue ?? null,
+      ...(access.summary && { summaryIssue: metadata?.summaryIssue ?? null }),
       ...(access.sentiment && { statistics: metadata?.statistics ?? null }),
       ...(access.summary && Object.fromEntries(Object.entries(metadata ?? {}).filter(([key]) => key !== "statistics"))),
     },
@@ -75,7 +76,8 @@ export async function getOwnedReport(id: string, owner: ReportIdentity, settings
 
 function missingClassification(field: "category" | "sentiment"): Prisma.CommentWhereInput {
   return { OR: [
-    { classificationStatus: "unclassified" }, { [field]: null }, { [field]: { isSet: false } }, { [field]: "" },
+    { classificationStatus: { in: ["unclassified", "pending"] } }, { [field]: { equals: "unclassified", mode: "insensitive" } },
+    { [field]: null }, { [field]: { isSet: false } }, { [field]: "" },
     ...(field === "sentiment" ? [{ sentiment: { notIn: [...sentiments], mode: "insensitive" as const } }] : []),
   ] };
 }
@@ -85,11 +87,11 @@ export function filterComments(analysisId: string, filters: CommentFilters) {
   if (filters.search) conditions.push({
     OR: [{ text: { contains: filters.search, mode: "insensitive" } }, { author: { contains: filters.search, mode: "insensitive" } }],
   });
-  if (filters.category) conditions.push(filters.category === "unclassified" ?
+  if (filters.category) conditions.push(filters.category.toLowerCase() === "unclassified" ?
     missingClassification("category") :
-    { category: { equals: filters.category, mode: "insensitive" } });
+    { AND: [hasCategory, { category: { equals: filters.category, mode: "insensitive" } }] });
   if (filters.sentiment) conditions.push(filters.sentiment === "unclassified" ? missingClassification("sentiment") :
-    { sentiment: { equals: filters.sentiment, mode: "insensitive" } });
+    { AND: [hasSentiment, { sentiment: { equals: filters.sentiment, mode: "insensitive" } }] });
   const direction = filters.sort === "oldest" ? "asc" : "desc";
   const orderBy: Prisma.CommentOrderByWithRelationInput[] = [{ publishedAt: direction }, { id: direction }];
   if (filters.sort === "likes") orderBy.unshift({ likeCount: "desc" });
@@ -102,8 +104,10 @@ export const publicCommentFields = {
   likeCount: true, replyCount: true, publishedAt: true, sourceUpdatedAt: true,
 } satisfies Prisma.CommentSelect;
 
-const hasCategory = { AND: [{ category: { isSet: true } }, { category: { notIn: [""] } }, { category: { not: null } }] } satisfies Prisma.CommentWhereInput;
-export const hasSentiment = { sentiment: { in: [...sentiments], mode: "insensitive" } } satisfies Prisma.CommentWhereInput;
+const classifiedStatus = { OR: [{ classificationStatus: null }, { classificationStatus: { isSet: false } },
+  { classificationStatus: { notIn: ["unclassified", "pending"] } }] } satisfies Prisma.CommentWhereInput;
+const hasCategory = { AND: [classifiedStatus, { category: { notIn: ["", "unclassified"], mode: "insensitive" } }, { category: { not: null } }, { category: { isSet: true } }] } satisfies Prisma.CommentWhereInput;
+export const hasSentiment = { AND: [classifiedStatus, { sentiment: { in: [...sentiments], mode: "insensitive" } }] } satisfies Prisma.CommentWhereInput;
 
 export async function commentMetrics(scope: Prisma.CommentWhereInput) {
   const [fetched, classified, categoryRows, sentimentRows] = await Promise.all([
@@ -117,7 +121,14 @@ export async function commentMetrics(scope: Prisma.CommentWhereInput) {
     const key = sentiments.find((value) => value.toLowerCase() === row.sentiment?.toLowerCase());
     if (key) sentimentCounts[key] += row._count._all;
   }
-  const categoryCounts = categoryRows.flatMap((row) => row.category ? [{ name: row.category, count: row._count._all }] : []);
+  const merged = new Map<string, number>();
+  for (const row of categoryRows) {
+    if (row.category) {
+      const id = row.category.toLowerCase();
+      merged.set(id, (merged.get(id) ?? 0) + row._count._all);
+    }
+  }
+  const categoryCounts = [...merged].map(([name, count]) => ({ name, count }));
   const uncategorized = fetched - categoryCounts.reduce((sum, { count }) => sum + count, 0);
   return { fetched, classified, sentimentCounts, uncategorized, categoryCounts };
 }

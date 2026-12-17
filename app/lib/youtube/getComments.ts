@@ -1,4 +1,5 @@
 import { youtubeRequest } from "./client";
+import { YouTubeRequestError } from "./errors";
 
 interface CommentItem {
   id: string;
@@ -26,18 +27,27 @@ interface Page<T> {
 
 export type YouTubeComment = ReturnType<typeof normalizeComment>;
 
-function normalizeComment({ id, snippet }: CommentItem, replyCount?: number) {
+const optionalText = (value: unknown) => typeof value === "string" ? value : null;
+const optionalDate = (value: unknown) => typeof value === "string" && Number.isFinite(Date.parse(value)) ? value : null;
+const optionalCount = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ?
+  Math.min(value, 2_147_483_647) : null;
+
+function normalizeComment(item: CommentItem | undefined, replyCount?: number) {
+  if (typeof item?.id !== "string" || !item.id || item.id !== item.id.trim() || !item.snippet) {
+    throw new YouTubeRequestError("YOUTUBE_API_ERROR", "YouTube returned a comment without a valid ID or metadata.", 502);
+  }
+  const { id, snippet } = item;
   return {
     id,
-    author: snippet.authorDisplayName ?? null,
-    authorProfileImage: snippet.authorProfileImageUrl ?? null,
-    authorChannelId: snippet.authorChannelId?.value ?? null,
-    parentId: snippet.parentId ?? null,
-    text: snippet.textOriginal ?? snippet.textDisplay ?? "",
-    likeCount: snippet.likeCount ?? 0,
-    replyCount: replyCount ?? null,
-    publishedAt: snippet.publishedAt ?? null,
-    updatedAt: snippet.updatedAt ?? null,
+    author: optionalText(snippet.authorDisplayName),
+    authorProfileImage: optionalText(snippet.authorProfileImageUrl),
+    authorChannelId: optionalText(snippet.authorChannelId?.value),
+    parentId: optionalText(snippet.parentId),
+    text: optionalText(snippet.textOriginal) ?? optionalText(snippet.textDisplay) ?? "",
+    likeCount: optionalCount(snippet.likeCount) ?? 0,
+    replyCount: optionalCount(replyCount),
+    publishedAt: optionalDate(snippet.publishedAt),
+    updatedAt: optionalDate(snippet.updatedAt),
   };
 }
 
@@ -49,7 +59,7 @@ export async function getCommentPage(videoId: string, maxResults: number, pageTo
   }
   const page = await youtubeRequest<Page<ThreadItem>>("commentThreads", { ...params, videoId });
   return {
-    comments: (page.items ?? []).map(({ snippet }) => normalizeComment(snippet.topLevelComment, snippet.totalReplyCount)),
+    comments: (page.items ?? []).map((item) => normalizeComment(item?.snippet?.topLevelComment, item?.snippet?.totalReplyCount)),
     nextPageToken: page.nextPageToken,
   };
 }
