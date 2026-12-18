@@ -11,6 +11,7 @@ export const paymentStatuses = ["PENDING", "SUCCESS", "FAILED", "CANCELLED", "EX
 export const transactionTypes = [
   "WELCOME_BONUS", "WELCOME_EXPIRATION", "RECHARGE", "ANALYSIS_RESERVATION", "ANALYSIS_DEDUCTION",
   "ANALYSIS_REFUND", "REFUND_REVERSAL", "ADMIN_ADJUSTMENT",
+  "SUBSCRIPTION_ALLOCATION", "CREDIT_EXPIRATION", "LEGACY_CONVERSION", "PROMOTIONAL_CREDIT",
 ] as const;
 
 export type WalletBalance = {
@@ -20,6 +21,13 @@ export type WalletBalance = {
   totalPurchasedTokens: number;
   totalConsumedTokens: number;
   totalRechargeAmountInPaise: string;
+  plan: string;
+  monthlyAllocated: number;
+  monthlyConsumed: number;
+  nextRenewalAt: string | null;
+  totalReleased: number;
+  totalPromotional: number;
+  migrationRequired: boolean;
 };
 
 const wholeRupees = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", minimumFractionDigits: 0 });

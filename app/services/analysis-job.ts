@@ -16,14 +16,40 @@ import { lockWallet, reserveAnalysisToken, settleAnalysisToken } from "./token-w
 import { assertFeature, assertOperational, getPlatformRecord, getPlatform } from "./platform";
 import { publishedStatuses } from "./report.service";
 import { analysisDebug } from "@/lib/ai/diagnostics";
+import { finalizeProviderUsage, providerJob } from "@/lib/ai/provider-usage";
 import { platformDefaults, type Platform } from "@/lib/platform-contract";
+import { calculateTokens, modeDetails, rateForMode, type AnalysisMode, type TokenRateSnapshot } from "@/lib/token-contract";
 
 const configuration = (job: AnalysisJob) => job.configuration ? job.configuration as Platform : platformDefaults();
+function modeConfiguration(settings: Platform, mode: AnalysisMode): Platform {
+  return { ...settings, features: { ...settings.features, summary: mode === "deep" && settings.features.summary },
+    categories: mode === "basic" ? settings.categories.filter(({ id }) => ["positive", "negative", "neutral", "other", "unclassified"].includes(id)) : settings.categories };
+}
+function analysisCachePolicy(settings: Platform) {
+  return JSON.stringify({ sentiment: settings.features.sentiment, categorization: settings.features.categorization,
+    summary: settings.features.summary, categories: settings.categories, ai: settings.ai }, (_key, value: unknown) => {
+    return value && typeof value === "object" && !Array.isArray(value) ?
+      Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) : value;
+  });
+}
+function actualCost(job: AnalysisJob, legacySuccess: boolean) {
+  return job.tokenRateSnapshot ? Math.max(0, calculateTokens(job.classified, job.tokenRateSnapshot as TokenRateSnapshot) - (job.billingBaseTokens ?? 0)) : legacySuccess;
+}
 const day = 86_400_000;
 const validationPausePrefix = "PRISMA_VALIDATION_ERROR:";
 const commentOrder = [{ position: "asc" }, { id: "asc" }] satisfies Prisma.CommentOrderByWithRelationInput[];
 const storedLabels = { category: true, sentiment: true, classificationStatus: true } as const;
 type StoredLabels = { category: string | null; sentiment: string | null; classificationStatus: string | null };
+async function groupedLabels(tx: Prisma.TransactionClient, analysisId: string) {
+  const rows = await tx.comment.aggregateRaw({ pipeline: [
+    { $match: { analysisId: { $oid: analysisId } } },
+    { $group: { _id: {
+      category: { $ifNull: ["$category", null] }, sentiment: { $ifNull: ["$sentiment", null] },
+      classificationStatus: { $ifNull: ["$classificationStatus", null] },
+    }, count: { $sum: 1 } } },
+  ] });
+  return (rows as unknown as { _id: StoredLabels; count: number }[]).map((row) => ({ ...row._id, _count: { _all: row.count } }));
+}
 type SummaryWork = { cursor: number; covered: number; evidence: { count: number; notes: string[] }[] };
 const summaryWork = (job: AnalysisJob) => job.summaryWork as SummaryWork | null ?? { cursor: 0, covered: 0, evidence: [] };
 
@@ -95,6 +121,13 @@ export function jobProgress(job: AnalysisJob): JobProgress {
     retryIssue, retryAttempts: (stage === "summary" ? job.summaryAttempt : job.attempt) + (job.databaseAttempts ?? 0),
     lastProcessedAt: job.lastProcessedAt?.toISOString() ?? null,
     resumeAvailable,
+    analysisMode: job.analysisMode ?? null, requestedComments: job.maxResults,
+    estimatedTokens: job.estimatedTokens ?? 0, reservedTokens: job.reservedTokens ?? 0,
+    consumedTokens: job.consumedTokens ?? null, releasedTokens: job.releasedTokens ?? null,
+    providerRequests: job.providerRequests ?? null,
+    failedComments: Math.max(0, (job.finishedAt ? job.fetched : job.processed) - job.classified),
+    remainingComments: job.finishedAt ? 0 : Math.max(0, job.maxResults - Math.max(job.processed, job.classified)),
+    estimatedConsumption: job.tokenRateSnapshot ? Math.max(0, calculateTokens(job.classified, job.tokenRateSnapshot as TokenRateSnapshot) - (job.billingBaseTokens ?? 0)) : 0,
   };
 }
 
@@ -123,22 +156,24 @@ export async function expireJobs(where: Prisma.AnalysisJobWhereInput, limit = 30
 }
 
 async function releaseAnalysisResources(tx: Transaction, job: AnalysisJob, publishPartial = false) {
+  await finalizeProviderUsage(tx, job.id);
   if (job.recoveryMode) {
     if (job.analysisId) {
       const unlocked = await tx.analysis.updateMany({ where: { id: job.analysisId, recoveryJobId: job.id }, data: { recoveryJobId: null } });
       if (unlocked.count && job.recoveryMode === "classification") {
-        const rows = await tx.comment.findMany({ where: { analysisId: job.analysisId }, select: storedLabels });
+        const rows = await groupedLabels(tx, job.analysisId);
         const totals = measureClassifications(rows, configuration(job), false);
         await persistTotals(tx, job, job.analysisId, totals);
       }
     }
+    if (job.tokenWalletId) await settleAnalysisToken(tx, job, actualCost(job, false));
     return;
   }
   if (job.guestId) await tx.guestUsage.update({ where: { id: job.guestId }, data: { reserved: { decrement: 1 } } });
-  await settleAnalysisToken(tx, job, false);
+  await settleAnalysisToken(tx, job, publishPartial ? actualCost(job, false) : false);
   if (job.analysisId) {
     if (publishPartial) {
-      const rows = await tx.comment.findMany({ where: { analysisId: job.analysisId }, select: storedLabels });
+      const rows = await groupedLabels(tx, job.analysisId);
       await persistTotals(tx, job, job.analysisId, measureClassifications(rows, configuration(job), false));
     }
     const analysis = await tx.analysis.update({ where: { id: job.analysisId }, data: { status: publishPartial ? "incomplete" : "failed" } });
@@ -156,7 +191,10 @@ export async function cancelAnalysis(id: string, owner: Owner) {
       data: { stage: "cancelled", finishedAt: new Date(), lease: null, error: "Analysis cancelled." },
     });
     const job = await tx.analysisJob.findFirst({ where });
-    if (cancelled.count && job) await releaseAnalysisResources(tx, job);
+    if (cancelled.count && job) {
+      await releaseAnalysisResources(tx, job, !!job.analysisId && job.classified > 0 && !!job.tokenRateSnapshot);
+      return tx.analysisJob.findFirst({ where });
+    }
     return job;
   }));
 }
@@ -180,20 +218,27 @@ export async function enqueueAnalysis(owner: Owner, request: {
   options: string[];
   includeReplies: boolean;
   videoKind?: string;
+  mode?: AnalysisMode;
+  fresh?: boolean;
+  maxApprovedTokens?: number;
 }) {
+  const mode = request.mode ?? "deep";
+  const options = request.mode ? [...modeDetails[mode].options].sort() : request.options;
   await expireJobs(jobOwner(owner));
   return retryDatabase(() => analysisTransaction(async (tx) => {
     const existing = await tx.analysisJob.findUnique({ where: { id: request.key } });
     if (existing) {
       const owned = owner.guest ? !existing.userId && owner.guest.id === existing.guestId : owner.userId === existing.userId;
       if (!owned || existing.videoId !== request.videoId || (request.maxResults !== undefined && existing.maxResults !== request.maxResults) ||
-          existing.includeReplies !== request.includeReplies || JSON.stringify(existing.options) !== JSON.stringify(request.options)) {
+          existing.includeReplies !== request.includeReplies || (existing.analysisMode ?? "deep") !== mode ||
+          !!existing.freshAnalysis !== !!request.fresh || JSON.stringify(existing.options) !== JSON.stringify(options)) {
         throw new AnalysisProblem("This request key is already in use.", 409);
       }
       return existing;
     }
 
-    const { settings, version } = await getPlatformRecord(tx);
+    const { settings: currentSettings, version } = await getPlatformRecord(tx);
+    const settings = modeConfiguration(currentSettings, mode);
     assertOperational(settings);
     assertFeature(settings, "analysis");
     if (owner.guest && !settings.features.guest) throw new AnalysisProblem("Sign in to analyze a video.", 403, "GUEST_DISABLED");
@@ -208,7 +253,7 @@ export async function enqueueAnalysis(owner: Owner, request: {
     if (owner.userId) {
       const account = await tx.user.findUnique({ where: { id: owner.userId }, select: { suspendedAt: true, analysisRestricted: true } });
       if (!account || account.suspendedAt || account.analysisRestricted) throw new AnalysisProblem("Analysis is restricted for this account.", 403);
-      const recent = await tx.analysis.findMany({
+      const recent = request.fresh ? [] : await tx.analysis.findMany({
         where: {
           userId: owner.userId, status: "completed", video: { youtubeId: request.videoId },
           requestedLimit: limit, createdAt: { gte: new Date(Date.now() - day) },
@@ -217,13 +262,14 @@ export async function enqueueAnalysis(owner: Owner, request: {
         select: { id: true, totalComments: true, classifiedCount: true, requestOptions: true },
       });
       const cached = recent.find((report) => {
-        const options = report.requestOptions as { options?: string[]; includeReplies?: boolean; version?: number } | null;
+        const prior = report.requestOptions as { options?: string[]; includeReplies?: boolean; version?: number; mode?: AnalysisMode; policy?: string } | null;
         if ((settings.features.categorization || settings.features.sentiment) && report.classifiedCount !== report.totalComments) return false;
-        return (options?.version ?? 0) === version && options?.includeReplies === request.includeReplies && JSON.stringify(options.options) === JSON.stringify(request.options);
+        const samePolicy = prior?.policy ? prior.policy === analysisCachePolicy(settings) : (prior?.version ?? 0) === version;
+        return samePolicy && (prior?.mode ?? "deep") === mode && prior?.includeReplies === request.includeReplies && JSON.stringify(prior.options) === JSON.stringify(options);
       });
       if (cached) return tx.analysisJob.create({
         data: {
-          id: request.key, userId: owner.userId, videoId: request.videoId, options: request.options,
+          id: request.key, userId: owner.userId, videoId: request.videoId, options, analysisMode: mode, estimatedTokens: 0, consumedTokens: 0,
           maxResults: limit, includeReplies: request.includeReplies, stage: "completed", analysisId: cached.id,
           fetched: cached.totalComments, processed: cached.totalComments, classified: cached.classifiedCount ?? 0,
           seenTokens: [], replyParents: [], batches: [], expiresAt: new Date(Date.now() + day), finishedAt: new Date(),
@@ -259,12 +305,17 @@ export async function enqueueAnalysis(owner: Owner, request: {
         throw new AnalysisProblem("Your remaining attempts are reserved by analyses in progress.", 409, "ATTEMPTS_RESERVED");
       }
     }
-    const reservation = owner.userId ? await reserveAnalysisToken(tx, owner.userId, request.key, settings.tokens.cost, wallet) : {};
+    const rate = rateForMode(settings.tokens, mode);
+    const estimate = owner.userId ? calculateTokens(limit, rate) : 0;
+    if (request.maxApprovedTokens !== undefined && estimate > request.maxApprovedTokens)
+      throw new AnalysisProblem("The token rate changed. Review the updated estimate before starting.", 409, "PRICE_CHANGED");
+    const reservation = owner.userId ? await reserveAnalysisToken(tx, owner.userId, request.key, estimate, wallet) : {};
     return tx.analysisJob.create({
       data: {
         ...reservation, id: request.key, userId: owner.userId ?? null, guestId: owner.guest?.id ?? null,
-        videoId: request.videoId, maxResults: limit, options: request.options,
-        configuration: settings, configurationVersion: version, deadlineAt: new Date(Date.now() + settings.analysis.timeoutMinutes * 60_000),
+        videoId: request.videoId, maxResults: limit, options, analysisMode: mode, freshAnalysis: request.fresh ?? false,
+        tokenRateSnapshot: owner.userId ? rate : undefined, estimatedTokens: estimate, reservedTokens: estimate,
+        configuration: settings, configurationVersion: version, deadlineAt: new Date(Date.now() + Math.min(settings.analysis.timeoutMinutes, settings.tokens.reservationExpirationMinutes) * 60_000),
         includeReplies: request.includeReplies, stage: "validating", expiresAt: new Date(Date.now() + day),
         seenTokens: [], replyParents: [], batches: [], finishedAt: null,
       },
@@ -275,12 +326,14 @@ export async function enqueueAnalysis(owner: Owner, request: {
 export async function enqueueAnalysisRecovery(owner: Owner, analysisId: string, mode: "classification" | "summary") {
   await expireJobs({ analysisId, ...jobOwner(owner) });
   return retryDatabase(() => analysisTransaction(async (tx) => {
-    const { settings, version } = await getPlatformRecord(tx);
-    assertOperational(settings);
-    assertFeature(settings, "analysis");
+    const { settings: current, version } = await getPlatformRecord(tx);
+    assertOperational(current);
+    assertFeature(current, "analysis");
     const report = await tx.analysis.findFirst({ where: { id: analysisId, ...jobOwner(owner), status: { in: publishedStatuses } },
       include: { video: { select: { youtubeId: true } } } });
-    if (!report || (owner.guest && !settings.guest.reports)) throw new AnalysisProblem("Analysis not found.", 404);
+    if (!report || (owner.guest && !current.guest.reports)) throw new AnalysisProblem("Analysis not found.", 404);
+    const priorMode = (report.requestOptions as { mode?: AnalysisMode } | null)?.mode ?? "deep";
+    const settings = modeConfiguration(current, priorMode);
     if (owner.userId) {
       const user = await tx.user.findUnique({ where: { id: owner.userId }, select: { suspendedAt: true, analysisRestricted: true } });
       if (!user || user.suspendedAt || user.analysisRestricted) throw new AnalysisProblem("Analysis is restricted for this account.", 403);
@@ -296,26 +349,34 @@ export async function enqueueAnalysisRecovery(owner: Owner, analysisId: string, 
       const active = await tx.analysisJob.findFirst({ where: { id: report.recoveryJobId, finishedAt: null, ...jobOwner(owner) } });
       if (active) return active;
     }
-    const rows = await tx.comment.findMany({ where: { analysisId }, select: storedLabels });
-    if (!rows.length) throw new AnalysisProblem("There are no stored comments to retry.", 409);
-    const classified = rows.filter((row) => wasClassified(row, settings, mode === "summary")).length;
+    const rows = await groupedLabels(tx, analysisId);
+    const { total, classified } = measureClassifications(rows, settings, mode === "summary");
+    if (!total) throw new AnalysisProblem("There are no stored comments to retry.", 409);
     const metadata = report.aiMetadata as Prisma.JsonObject | null;
-    if (mode === "classification" && classified === rows.length) throw new AnalysisProblem("All stored comments are already classified.", 409);
+    if (mode === "classification" && classified === total) throw new AnalysisProblem("All stored comments are already classified.", 409);
     const rawOnly = !settings.features.categorization && !settings.features.sentiment;
     if (mode === "summary" && !classified && !rawOnly) throw new AnalysisProblem("Retry classification before generating a summary.", 409);
-    if (mode === "summary" && report.summary && metadata?.summaryEvidenceCount === (rawOnly ? rows.length : classified) && !metadata.summaryIssue) {
+    if (mode === "summary" && report.summary && metadata?.summaryEvidenceCount === (rawOnly ? total : classified) && !metadata.summaryIssue) {
       throw new AnalysisProblem("The summary already covers the stored classifications.", 409);
     }
     const id = randomUUID();
     const options = (report.requestOptions as { options?: string[] } | null)?.options ?? ["keywords", "questions", "feature", "bugs", "spam"];
     const collectionIssue = typeof metadata?.collectionIssue === "string" ? metadata.collectionIssue : null;
+    const original = owner.userId && mode === "classification" ? await tx.analysisJob.findFirst({
+      where: { analysisId, userId: owner.userId, OR: [{ recoveryMode: null }, { recoveryMode: { isSet: false } }], tokenWalletId: { not: null } }, orderBy: { createdAt: "asc" },
+    }) : null;
+    const rate = original?.tokenRateSnapshot as TokenRateSnapshot | null;
+    const billingBaseTokens = rate ? (await tx.analysisJob.aggregate({ where: { analysisId, userId: owner.userId }, _sum: { consumedTokens: true } }))._sum.consumedTokens ?? 0 : 0;
+    const estimate = rate ? Math.max(0, calculateTokens(total, rate) - billingBaseTokens) : 0;
+    const reservation = estimate && owner.userId ? await reserveAnalysisToken(tx, owner.userId, id, estimate) : {};
     await tx.analysis.update({ where: { id: analysisId }, data: { recoveryJobId: id } });
     return tx.analysisJob.create({ data: {
-      id, ...jobOwner(owner), analysisId, recoveryMode: mode, videoId: report.video.youtubeId, maxResults: rows.length,
-      fetched: rows.length, classified, options, includeReplies: false, configuration: settings,
+      ...reservation, id, ...jobOwner(owner), analysisId, analysisMode: priorMode, recoveryMode: mode, videoId: report.video.youtubeId, maxResults: total,
+      tokenRateSnapshot: rate ?? undefined, billingBaseTokens, estimatedTokens: estimate, reservedTokens: estimate,
+      fetched: total, classified, options, includeReplies: false, configuration: settings,
       configurationVersion: version, collectionIssue, stage: mode === "summary" ? "summary" : "preparing",
       seenTokens: [], replyParents: [], batches: [], finishedAt: null, expiresAt: new Date(Date.now() + day),
-      deadlineAt: new Date(Date.now() + settings.analysis.timeoutMinutes * 60_000),
+      deadlineAt: new Date(Date.now() + Math.min(settings.analysis.timeoutMinutes, settings.tokens.reservationExpirationMinutes) * 60_000),
     } });
   }));
 }
@@ -341,14 +402,16 @@ async function finish(job: AnalysisJob, reportStatus: "completed" | "incomplete"
     stage: reportStatus === "incomplete" ? "partial" : reportStatus, finishedAt: new Date(), error: message ?? null,
   }, async (tx) => {
     const current = await tx.analysisJob.findUniqueOrThrow({ where: { id: job.id } });
+    await finalizeProviderUsage(tx, job.id);
     if (!current.recoveryMode && current.guestId) await tx.guestUsage.update({
       where: { id: current.guestId },
       data: { reserved: { decrement: 1 }, completed: { increment: reportStatus === "completed" ? 1 : 0 } },
     });
-    if (!current.recoveryMode) await settleAnalysisToken(tx, current, reportStatus === "completed");
+    if (!current.recoveryMode || current.tokenWalletId) await settleAnalysisToken(tx, current,
+      reportStatus === "failed" ? false : actualCost(current, reportStatus === "completed"));
     if (!job.analysisId) return;
     if (current.recoveryMode) {
-      if (reportStatus === "failed") return releaseAnalysisResources(tx, current);
+      if (reportStatus === "failed") return releaseAnalysisResources(tx, { ...current, tokenWalletId: null });
       await tx.analysis.updateMany({ where: { id: job.analysisId, recoveryJobId: job.id },
         data: { recoveryJobId: null, ...(current.recoveryMode === "classification" && { status: reportStatus }) } });
       return;
@@ -383,7 +446,7 @@ async function startVideo(job: AnalysisJob) {
       data: {
         id, userId: current.userId, guestId: current.userId ? null : current.guestId, videoId: record.id,
         title: video.title, status: "processing", requestedLimit: job.maxResults,
-        requestOptions: { options: job.options, includeReplies: job.includeReplies, version: job.configurationVersion ?? 0, categories: settings.categories },
+        requestOptions: { options: job.options, includeReplies: job.includeReplies, version: job.configurationVersion ?? 0, categories: settings.categories, mode: job.analysisMode ?? "deep", policy: analysisCachePolicy(settings) },
         videoSnapshot: video,
       },
     });
@@ -436,9 +499,12 @@ async function prepare(job: AnalysisJob, analysisId: string) {
   const settings = configuration(job);
   if (!settings.features.sentiment && !settings.features.categorization) return checkpoint(job, { stage: "categorizing" });
   const models = await getAvailableModels(getOpenRouterConfig(settings.ai));
-  const rows = await prisma.comment.findMany({ where: { analysisId }, orderBy: commentOrder, select: { text: true } });
+  const cursor = job.batchPlanCursor ?? 0;
+  const rows = await prisma.comment.findMany({ where: { analysisId }, orderBy: commentOrder, skip: cursor, take: 500, select: { text: true } });
   const batches = planCommentBatches(rows.map(({ text }) => text), settings, models, job.options.includes("language"), job.options.includes("keywords"));
-  await checkpoint(job, { batches, stage: "analyzing", attempt: 0 });
+  const next = cursor + rows.length;
+  if (!rows.length && next < job.fetched) throw new AnalysisProblem("Stored comment count changed during batch planning.", 500);
+  await checkpoint(job, { batches: [...(cursor ? job.batches : []), ...batches], batchPlanCursor: next, stage: next >= job.fetched ? "analyzing" : "preparing", attempt: 0 });
 }
 
 function retryDelay(attempt: number, error?: OpenRouterError) {
@@ -494,7 +560,7 @@ async function classifyBatch(job: AnalysisJob, analysisId: string) {
     return [{
       q: { _id: { $oid: row.id }, analysisId: { $oid: analysisId } },
       u: { $set: {
-        category: settings.features.categorization ? result.category : row.category,
+        category: settings.features.categorization ? job.analysisMode === "basic" && settings.features.sentiment ? result.sentiment.toLowerCase() : result.category : row.category,
         sentiment: settings.features.sentiment ? result.sentiment : row.sentiment, tags: result.tags,
         ...(job.options.includes("language") && { language: result.language || null }),
         classificationStatus: "completed", updatedAt: { $date: now },
@@ -524,16 +590,16 @@ function advanceBatch(job: AnalysisJob, size: number): JobUpdate {
   };
 }
 
-function measureClassifications(rows: StoredLabels[], settings: Platform, historical: boolean) {
+function measureClassifications(rows: (StoredLabels & { _count?: { _all: number } })[], settings: Platform, historical: boolean) {
   const categoryCounts = new Map<string, number>();
   const sentimentCounts = { Positive: 0, Negative: 0, Neutral: 0 };
-  const total = rows.length;
+  const total = rows.reduce((sum, row) => sum + (row._count?._all ?? 1), 0);
   const classifiedRows = rows.filter((row) => wasClassified(row, settings, historical));
-  const classified = classifiedRows.length;
+  const classified = classifiedRows.reduce((sum, row) => sum + (row._count?._all ?? 1), 0);
   for (const row of classifiedRows) {
     const category = categoryOf(row.category), sentiment = sentimentOf(row.sentiment);
-    if (category) categoryCounts.set(category, (categoryCounts.get(category) ?? 0) + 1);
-    if (sentiment) sentimentCounts[sentiment]++;
+    if (category) categoryCounts.set(category, (categoryCounts.get(category) ?? 0) + (row._count?._all ?? 1));
+    if (sentiment) sentimentCounts[sentiment] += row._count?._all ?? 1;
   }
   const ranked = [...sentiments].sort((a, b) => sentimentCounts[b] - sentimentCounts[a]);
   const overallSentiment = !sentimentCounts[ranked[0]] ? null :
@@ -549,6 +615,12 @@ async function persistTotals(tx: Transaction, job: AnalysisJob, analysisId: stri
   const oldOptions = previous.requestOptions as Prisma.JsonObject | null;
   const classificationChanged = job.recoveryMode === "classification" && previous.classifiedCount !== classified;
   const definitions = oldOptions?.categories as Platform["categories"] | undefined;
+  const topics = job.analysisMode === "advanced" && configuration(job).ai.topics ?
+    (await tx.comment.aggregateRaw({ pipeline: [
+      { $match: { analysisId: { $oid: analysisId }, classificationStatus: "completed" } },
+      { $unwind: "$tags" }, { $group: { _id: "$tags", count: { $sum: 1 } } },
+      { $sort: { count: -1, _id: 1 } }, { $limit: 20 },
+    ] }) as unknown as { _id: string; count: number }[]).map(({ _id }) => _id) : null;
   await tx.analysis.update({ where: { id: analysisId }, data: {
     totalComments: total, classifiedCount: classified, ...(job.batches.length > 0 && { analyzedChunks: job.batch }),
     overallSentiment, aiMetadata: {
@@ -556,6 +628,7 @@ async function persistTotals(tx: Transaction, job: AnalysisJob, analysisId: stri
       unclassified: total - classified, collectionIssue: job.collectionIssue,
       classificationIssue: !noClassification && total !== classified ? job.providerIssue ?? oldMetadata?.classificationIssue ?? "Some comments could not be classified." : null,
       ...(job.recoveryMode === "classification" && { summaryIssue: null }),
+      ...(topics && { trendingTopics: topics }),
     },
     ...(job.recoveryMode === "classification" && { requestOptions: { ...oldOptions, categories: [
       ...new Map([...(Array.isArray(definitions) ? definitions : []), ...configuration(job).categories].map((category) => [category.id, category])).values(),
@@ -571,7 +644,7 @@ async function persistTotals(tx: Transaction, job: AnalysisJob, analysisId: stri
 
 async function storeTotals(job: AnalysisJob, analysisId: string) {
   const settings = configuration(job);
-  const rows = await prisma.comment.findMany({ where: { analysisId }, select: storedLabels });
+  const rows = await groupedLabels(prisma as unknown as Prisma.TransactionClient, analysisId);
   const totals = measureClassifications(rows, settings, job.recoveryMode === "summary");
   const { total, classified, noClassification, categoryCounts, sentimentCounts } = totals;
   if (total !== job.fetched || classified !== job.classified) throw new AnalysisProblem("The stored comment totals failed validation.", 500);
@@ -588,6 +661,14 @@ async function generateSummary(job: AnalysisJob, analysisId: string) {
   const budget = Math.max(1500, Math.min(28_000, limits.context - limits.completion - 4200));
   const work = summaryWork(job);
   const noClassification = !settings.features.categorization && !settings.features.sentiment && !job.classified;
+  if (encodedSize(work.evidence) > budget && work.evidence.length > 1) {
+    let size = 2;
+    while (size < work.evidence.length && encodedSize(work.evidence.slice(0, size + 1)) < budget) size++;
+    const section = work.evidence.slice(0, size);
+    const notes = await summarizeEvidence({ task: "combine", evidence: section }, job.summaryAttempt, settings.ai, limits.completion, job.aiModelOffset ?? 0);
+    const combined = { count: section.reduce((sum, entry) => sum + entry.count, 0), notes };
+    return checkpoint(job, { summaryWork: { ...work, evidence: [...work.evidence.slice(size), combined] }, summaryAttempt: 0 });
+  }
   let walked = 0;
   const comments = [];
   if (work.cursor < job.fetched) {
@@ -612,14 +693,6 @@ async function generateSummary(job: AnalysisJob, analysisId: string) {
       analysisDebug("summary evidence", { job: job.id, covered: next.covered, scanned: next.cursor, fetched: job.fetched });
       return checkpoint(job, { summaryWork: next, summaryAttempt: 0 });
     }
-  }
-  if (encodedSize(work.evidence) > budget && work.evidence.length > 1) {
-    let size = 2;
-    while (size < work.evidence.length && encodedSize(work.evidence.slice(0, size + 1)) < budget) size++;
-    const section = work.evidence.slice(0, size);
-    const notes = await summarizeEvidence({ task: "combine", evidence: section }, job.summaryAttempt, settings.ai, limits.completion, job.aiModelOffset ?? 0);
-    const combined = { count: section.reduce((sum, entry) => sum + entry.count, 0), notes };
-    return checkpoint(job, { summaryWork: { ...work, evidence: [...work.evidence.slice(size), combined] }, summaryAttempt: 0 });
   }
   const report = await prisma.analysis.findUniqueOrThrow({ where: { id: analysisId }, include: { categories: true } });
   const covered = work.covered + comments.length;
@@ -709,7 +782,13 @@ async function step(job: AnalysisJob) {
         await tx.analysis.update({ where: { id: analysisId }, data: { aiMetadata: { ...report.aiMetadata as Prisma.JsonObject, summaryIssue: issue } } });
       });
     }
-    if (error instanceof AnalysisProblem) return finish(job, "failed", error.message);
+    if (error instanceof AnalysisProblem) {
+      if (analysisId && job.classified && job.tokenRateSnapshot && !job.recoveryMode) {
+        return checkpoint(job, { stage: "partial", finishedAt: new Date(), error: error.message },
+          (tx) => releaseAnalysisResources(tx, job, true));
+      }
+      return finish(job, "failed", error.message);
+    }
     throw error;
   }
 }
@@ -744,7 +823,7 @@ export async function advanceAnalysis(id?: string, owner?: Owner, resume = false
       analysisDebug("job step", { job: job.id, stage: job.stage, batch: job.batch + 1, size: job.batches[job.batch],
         attempt: job.attempt + 1, classified: job.classified, fetched: job.fetched, summaryAttempt: job.summaryAttempt });
       try {
-        await step(job);
+        await providerJob.run(job.id, () => step(job));
       } catch (error) {
         if (isPrismaValidationError(error)) {
           let paused = false;

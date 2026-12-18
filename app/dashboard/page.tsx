@@ -28,7 +28,7 @@ export default async function Dashboard() {
       <div className="stack gap-2"><h1>Audience overview</h1><p className="muted">Your video analyses, audience sentiment, and saved comments.</p></div>
       {settings.analysis && <Link className="button primary" href="/analyze"><Plus size={17} /> Analyze video</Link>}
     </header>
-    <WalletOverview initial={publicWallet(wallet)} />
+    <WalletOverview initial={publicWallet(wallet)} commentsPerToken={platform.tokens.commentsPerToken} basicMultiplier={platform.tokens.basicMultiplier} minimumAnalysisTokens={platform.tokens.minimumAnalysisTokens} />
     <div className="stats-grid">{stats.map(([label, count]) => <div className="panel stack gap-2" key={label}><p className="meta-line">{label}</p><p className="stat-value">{count.toLocaleString()}</p></div>)}</div>
     <div className="flex flex-wrap gap-2">
       {settings.history && <Link className="button" href="/history"><History size={16} /> History</Link>}

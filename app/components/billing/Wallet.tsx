@@ -45,10 +45,13 @@ export function WalletBadge({ initial }: { initial?: WalletBalance }) {
   </div>;
 }
 
-export function WalletOverview({ initial, actions = true }: { initial: WalletBalance; actions?: boolean }) {
+export function WalletOverview({ initial, actions = true, commentsPerToken = 100, basicMultiplier = 1, minimumAnalysisTokens = 1 }: { initial: WalletBalance; actions?: boolean; commentsPerToken?: number; basicMultiplier?: number; minimumAnalysisTokens?: number }) {
   const wallet = useWallet(initial) ?? initial;
   const stats = [
     ["Available tokens", wallet.availableBalance.toLocaleString("en-IN")],
+    ["Monthly allocated", wallet.monthlyAllocated.toLocaleString("en-IN")],
+    ["Reserved tokens", wallet.reservedBalance.toLocaleString("en-IN")],
+    ["Estimated Basic comments", wallet.migrationRequired ? "—" : (wallet.availableBalance < minimumAnalysisTokens ? 0 : Math.floor(wallet.availableBalance * commentsPerToken / basicMultiplier)).toLocaleString("en-IN")],
     ["Purchased tokens", wallet.totalPurchasedTokens.toLocaleString("en-IN")],
     ["Used tokens", wallet.totalConsumedTokens.toLocaleString("en-IN")],
     ["Lifetime recharges", formatRupees(wallet.totalRechargeAmountInPaise)],
@@ -61,9 +64,16 @@ export function WalletOverview({ initial, actions = true }: { initial: WalletBal
     <dl className="stats-grid">{stats.map(([label, value]) => <div className="stat-box" key={label}>
       <dt className="meta-line">{label}</dt><dd className="stat-value">{value}</dd>
     </div>)}</dl>
+    <div className="stack gap-1">
+      <p className="meta-line">{wallet.plan[0].toUpperCase() + wallet.plan.slice(1)} plan · {wallet.monthlyConsumed} used this month{wallet.nextRenewalAt && " · Renews " + new Date(wallet.nextRenewalAt).toISOString().slice(0, 10)}</p>
+      <progress className="progress-track" value={Math.min(wallet.monthlyConsumed, wallet.monthlyAllocated)} max={Math.max(1, wallet.monthlyAllocated)} aria-label="Monthly allocation used" />
+      {wallet.migrationRequired && <p className="notice danger">Your legacy balance is preserved. Contact support to approve its conversion to comment-based credits.</p>}
+    </div>
     {actions && <div className="flex flex-wrap gap-2">
       <Link href="/recharge#packages" className="button primary"><Plus size={16} aria-hidden /> Recharge tokens</Link>
       <Link href="/recharge/history" className="button">Transaction history</Link>
+      <Link href="/tokens/usage" className="button">Token usage</Link>
+      <Link href="/tokens/usage#plans" className="button">Upgrade plan</Link>
     </div>}
   </section>;
 }

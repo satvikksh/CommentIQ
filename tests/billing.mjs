@@ -20,7 +20,7 @@ export async function billingChecks({ Client, prisma, finish, base, adminId, adm
   assert.equal(signup.status, 200);
   const userId = signup.user.id;
   const wallet = await prisma.tokenWallet.findUniqueOrThrow({ where: { userId } });
-  assert.equal(wallet.availableBalance, 100);
+  assert.equal(wallet.availableBalance, 150);
   assert.equal((await visitor.json("/api/tokens/balance")).status, 401);
   assert.equal((await visitor.json("/api/payments/history")).status, 401);
   assert.equal((await call(legacy, "/api/auth/sign-in/email", { email: adminEmail, password: adminPassword })).status, 200);
@@ -42,30 +42,30 @@ export async function billingChecks({ Client, prisma, finish, base, adminId, adm
   const jobKey = randomUUID();
   const job = await user.start(youtubeId, 13, jobKey);
   assert.equal(job.status, 202);
-  assert.equal((await balance(user)).availableBalance, 99);
+  assert.equal((await balance(user)).availableBalance, 149);
   assert.equal((await balance(user)).reservedBalance, 1);
   assert.equal((await user.start(youtubeId, 13, jobKey)).job.id, job.job.id);
   assert.equal((await finish(user, job.job.id)).classified, 13);
-  assert.equal((await balance(user)).availableBalance, 99);
+  assert.equal((await balance(user)).availableBalance, 149);
   assert.equal((await balance(user)).totalConsumedTokens, 1);
   assert.equal((await user.start(youtubeId, 13)).status, 200);
-  assert.equal((await balance(user)).availableBalance, 99);
+  assert.equal((await balance(user)).availableBalance, 149);
   const missing = await user.start(failedId, 10);
   assert.equal((await finish(user, missing.job.id)).stage, "failed");
   const incomplete = await user.start(partialId, 11);
   assert.equal((await finish(user, incomplete.job.id)).classified, 10);
-  assert.equal((await balance(user)).availableBalance, 99);
+  assert.equal((await balance(user)).availableBalance, 148);
   const original = await prisma.analysisJob.findUniqueOrThrow({ where: { id: incomplete.job.id } });
   setRepairPartial(true);
   try {
     const recovery = await call(user, "/api/analyze/recovery", { analysisId: original.analysisId, mode: "classification" });
     assert.equal(recovery.status, 202, JSON.stringify(recovery));
     assert.equal((await finish(user, recovery.job.id)).classified, 11);
-    assert.equal((await balance(user)).availableBalance, 99);
-    assert.equal((await balance(user)).totalConsumedTokens, 1);
+    assert.equal((await balance(user)).availableBalance, 148);
+    assert.equal((await balance(user)).totalConsumedTokens, 2);
   } finally { setRepairPartial(false); }
 
-  const debit = { action: "adjust", userId, delta: -98, confirmed: true, reason: "QA balance adjustment", requestKey: randomUUID() };
+  const debit = { action: "adjust", userId, delta: -147, confirmed: true, reason: "QA balance adjustment", requestKey: randomUUID() };
   assert.equal((await call(admin, "/api/admin/billing", debit)).data.availableBalance, 1);
   assert.equal((await call(admin, "/api/admin/billing", debit)).data.availableBalance, 1);
   assert.equal((await call(admin, "/api/admin/billing", { ...debit, delta: -100, requestKey: randomUUID() })).status, 409);

@@ -1,5 +1,6 @@
 import { getOpenRouterConfig, OpenRouterError } from "./client";
 import { analysisDebug } from "../ai/diagnostics";
+import { beginProviderUsage, endProviderUsage } from "../ai/provider-usage";
 
 export type OpenRouterModel = {
   name?: string;
@@ -121,11 +122,13 @@ export async function chatWithAI(options: {
       { effort: "low", exclude: true };
   analysisDebug("OpenRouter request", { purpose: options.purpose, model: model.id, fallback: model.id !== config.models[0],
     attempt: options.attempt + 1, structured, outputTokens: output });
+  const usageRequest = await beginProviderUsage(model.id, options.purpose, options.attempt);
   const response = await routerFetch(config.baseURL + "/chat/completions", {
     method: "POST",
     headers: { Authorization: "Bearer " + config.apiKey, "Content-Type": "application/json" },
     body: JSON.stringify({
       model: model.id,
+      usage: { include: true },
       messages: [
         { role: "system", content: options.instructions + "\nOutput only JSON matching this schema: " + JSON.stringify(options.schema) },
         { role: "user", content: JSON.stringify(options.data) },
@@ -136,14 +139,23 @@ export async function chatWithAI(options: {
       ...(structured ? { response_format: { type: "json_schema", json_schema: { name: "commentiq", strict: true, schema: options.schema } } } : {}),
       provider: { require_parameters: Boolean(structured), ...(config.allowPaid ? {} : { max_price: { prompt: 0, completion: 0, request: 0 } }) },
     }),
-  }, config.timeoutMs, options.purpose ?? "completion");
-  if (!response.ok) throw await rejectedResponse(response);
-  const payload = await response.json().catch((error: unknown) => {
+  }, config.timeoutMs, options.purpose ?? "completion").catch(async (error) => {
+    await endProviderUsage(usageRequest, undefined);
+    throw error;
+  });
+  if (!response.ok) {
+    const errorPayload = await response.clone().json().catch(() => undefined);
+    await endProviderUsage(usageRequest, response.status, errorPayload);
+    throw await rejectedResponse(response);
+  }
+  const payload = await response.json().catch(async (error: unknown) => {
+    await endProviderUsage(usageRequest, response.status);
     if (error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name)) {
       throw new OpenRouterError("OpenRouter timed out while returning the answer.", 504, 0, "response_timeout");
     }
     throw new OpenRouterError("OpenRouter returned an invalid API response.", 502, 0, "invalid_envelope");
   });
+  await endProviderUsage(usageRequest, response.status, payload);
   const choice = payload?.choices?.[0];
   analysisDebug("OpenRouter response", { purpose: options.purpose,
     model: typeof payload?.model === "string" && /^[a-z0-9_.:/~-]{1,180}$/i.test(payload.model) ? payload.model : model.id,

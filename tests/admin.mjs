@@ -48,27 +48,27 @@ export async function adminChecks({ Client, prisma, finish, base, adminEmail, ad
 
   const existing = await signup(another, adminPassword);
   assert.equal(existing.status, 200, JSON.stringify(existing));
-  assert.equal((await wallet(another)).availableBalance, 100);
+  assert.equal((await wallet(another)).availableBalance, 150);
   assert.equal((await another.json("/api/admin/settings")).status, 401);
   assert.equal((await another.request("/admin/users")).status, 307);
-  await save("tokens", (rules) => ({ ...rules, welcome: 50, cost: 2, welcomeExpiryDays: 1 }));
+  await save("tokens", (rules) => ({ ...rules, welcome: 50, minimumAnalysisTokens: 2, welcomeExpiryDays: 1 }));
   const created = await signup(user, adminPassword);
   assert.equal(created.status, 200, JSON.stringify(created));
   const userId = created.user.id;
   assert.equal(created.user.welcomeTokensAtSignup, undefined);
-  assert.equal((await wallet(user)).availableBalance, 50);
-  assert.equal((await wallet(another)).availableBalance, 100);
+  assert.equal((await wallet(user)).availableBalance, 100);
+  assert.equal((await wallet(another)).availableBalance, 150);
   assert.equal(await prisma.tokenTransaction.count({ where: { userId, transactionType: "WELCOME_BONUS" } }), 1);
   assert.ok((await prisma.tokenWallet.findUniqueOrThrow({ where: { userId } })).welcomeExpiresAt);
   const found = success(await admin.json("/api/admin/users?search=" + encodeURIComponent(created.user.email)));
   assert.equal(found.total, 1);
-  assert.equal(found.rows[0].wallet.availableBalance, 50);
+  assert.equal(found.rows[0].wallet.availableBalance, 100);
   assert.equal(found.rows[0].password, undefined);
 
   const adjust = { userId, delta: 100, reason, confirmed: true, requestKey: randomUUID() };
   assert.equal((await post(admin, "/api/admin/tokens/adjust", { ...adjust, confirmed: false })).status, 400);
-  assert.equal(success(await post(admin, "/api/admin/tokens/adjust", adjust)).availableBalance, 150);
-  assert.equal(success(await post(admin, "/api/admin/tokens/adjust", adjust)).availableBalance, 150);
+  assert.equal(success(await post(admin, "/api/admin/tokens/adjust", adjust)).availableBalance, 200);
+  assert.equal(success(await post(admin, "/api/admin/tokens/adjust", adjust)).availableBalance, 200);
   await save("features", (flags) => ({ ...flags, promotions: true }));
   const campaign = { phase: "preview", segment: "selected", userIds: [userId, existing.user.id], quantity: 20, reason, key: randomUUID() };
   const preview = success(await post(admin, "/api/admin/tokens/bulk-credit", campaign));
@@ -77,8 +77,8 @@ export async function adminChecks({ Client, prisma, finish, base, adminEmail, ad
   assert.equal((await post(admin, "/api/admin/tokens/bulk-credit", { ...confirm, password: "invalid" })).status, 403);
   assert.equal(success(await post(admin, "/api/admin/tokens/bulk-credit", confirm)).processed, 2);
   assert.equal(success(await post(admin, "/api/admin/tokens/bulk-credit", { ...confirm, password: undefined })).processed, 2);
-  assert.equal((await wallet(user)).availableBalance, 170);
-  assert.equal((await wallet(another)).availableBalance, 120);
+  assert.equal((await wallet(user)).availableBalance, 220);
+  assert.equal((await wallet(another)).availableBalance, 170);
 
   const models = success(await admin.json("/api/admin/ai-settings/models"));
   assert.equal(models.find(({ id }) => id === "qa/paid").free, false);
@@ -117,7 +117,7 @@ export async function adminChecks({ Client, prisma, finish, base, adminEmail, ad
   assert.equal(comments.comments.length, 6);
   assert.equal(comments.comments[0].category, custom.id);
   assert.ok(comments.comments.every(({ text, author, likeCount }) => text && author && Number.isFinite(likeCount)));
-  assert.equal((await wallet(user)).availableBalance, 168);
+  assert.equal((await wallet(user)).availableBalance, 218);
   const xlsx = await user.request("/api/export/xlsx?analysisId=" + report.analysisId);
   assert.equal(xlsx.status, 200);
   assert.equal(Buffer.from(await xlsx.arrayBuffer()).subarray(0, 4).toString("hex"), "504b0304");
@@ -171,12 +171,12 @@ export async function adminChecks({ Client, prisma, finish, base, adminEmail, ad
   const signature = createHmac("sha256", "fixture-cashfree-secret").update(stamp + webhookBody).digest("base64");
   assert.equal((await fetch(base + "/api/payments/webhook", { method: "POST", body: webhookBody,
     headers: { "x-webhook-timestamp": stamp, "x-webhook-signature": signature } })).status, 200);
-  assert.equal((await wallet(user)).availableBalance, 368);
+  assert.equal((await wallet(user)).availableBalance, 418);
   assert.equal(success(await post(admin, "/api/admin/payments/" + orderId + "/reconcile", {})).paymentStatus, "SUCCESS");
   const refund = { key: randomUUID(), paise: 500, reason, password: adminPassword, confirmed: true };
   assert.equal(success(await post(admin, "/api/admin/payments/" + orderId + "/refund", refund)).status, "SUCCESS");
   assert.equal(success(await post(admin, "/api/admin/payments/" + orderId + "/refund", refund)).status, "SUCCESS");
-  assert.equal((await wallet(user)).availableBalance, 348);
+  assert.equal((await wallet(user)).availableBalance, 398);
   assert.equal(pending.refunds.length, 1);
   assert.equal(success(await admin.json("/api/admin/audit-logs?action=REFUND_CONFIRMED&search=" + orderId)).rows[0].status, "SUCCESS");
 
@@ -186,7 +186,7 @@ export async function adminChecks({ Client, prisma, finish, base, adminEmail, ad
   assert.equal(state.version, version + 1);
   assert.equal(state.settings.features.maintenance, false);
   assert.equal(state.settings.categories.find(({ id }) => id === custom.id).active, false);
-  assert.equal((await wallet(user)).availableBalance, 348);
+  assert.equal((await wallet(user)).availableBalance, 398);
   success(await admin.json("/api/admin/users/" + userId, { method: "PATCH", body: { action: "suspend", reason, confirmed: true } }));
   assert.equal((await user.json("/api/tokens/balance")).status, 401);
   assert.equal((await post(user, "/api/auth/sign-in/email", { email: created.user.email, password: adminPassword })).status, 401);

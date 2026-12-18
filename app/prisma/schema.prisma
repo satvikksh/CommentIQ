@@ -22,6 +22,7 @@ model User {
   analysisRestricted        Boolean?
   rechargeRestricted        Boolean?
   welcomeTokensAtSignup     Int?
+  tokenSchemeAtSignup       Int?
   welcomeExpiryDaysAtSignup Int?
 
   createdAt     DateTime @default(now())
@@ -280,6 +281,20 @@ model AnalysisJob {
   tokenWalletId        String?   @db.ObjectId
   tokenPurchaseId      String?
   tokenHolds           Json?
+  analysisMode         String?
+  tokenRateSnapshot    Json?
+  billingBaseTokens    Int?
+  freshAnalysis       Boolean?
+  estimatedTokens      Int?
+  reservedTokens       Int?
+  consumedTokens       Int?
+  releasedTokens       Int?
+  providerInputTokens  Float?
+  providerOutputTokens Float?
+  providerCost         Float?
+  providerRequests     Int?
+  providerRetries      Int?
+  batchPlanCursor      Int?
   configuration        Json?
   configurationVersion Int?
   recoveryMode         String?
@@ -364,6 +379,10 @@ enum TokenTransactionType {
   ANALYSIS_REFUND
   REFUND_REVERSAL
   ADMIN_ADJUSTMENT
+  SUBSCRIPTION_ALLOCATION
+  CREDIT_EXPIRATION
+  LEGACY_CONVERSION
+  PROMOTIONAL_CREDIT
 }
 
 model TokenWallet {
@@ -384,8 +403,48 @@ model TokenWallet {
 
   expiringWelcome  Int?
   welcomeExpiresAt DateTime?
+  tokenScheme      Int?
+  subscriptionPlan String?
+  nextRenewalAt    DateTime?
+  monthlyAllocated Int?
+  monthlyConsumed  Int?
+  totalReleased    Int?
+  totalPromotional Int?
 
   @@map("token_wallet")
+}
+
+model TokenCredit {
+  id         String   @id @map("_id")
+  walletId   String   @db.ObjectId
+  source     String
+  quantity   Int
+  remaining  Int
+  expiresAt  DateTime?
+  createdAt  DateTime @default(now())
+
+  @@index([walletId, remaining, expiresAt])
+  @@map("token_credit")
+}
+
+model AiProviderUsage {
+  id           String   @id @map("_id")
+  jobId        String
+  model        String
+  provider     String?
+  purpose      String?
+  attempt      Int
+  inputTokens  Int?
+  outputTokens Int?
+  totalTokens  Int?
+  costUsd      Float?
+  httpStatus   Int?
+  durationMs   Int?
+  createdAt    DateTime @default(now())
+
+  @@index([jobId, createdAt])
+  @@index([createdAt])
+  @@map("ai_provider_usage")
 }
 
 model TokenTransaction {
@@ -419,6 +478,7 @@ model PaymentTransaction {
   cashfreeOrderId       String?
   cashfreePaymentId     String?
   tokenQuantity         Int
+  creditMultiplier      Int?
   quote                 Json?
   amountInPaise         Int
   currency              String

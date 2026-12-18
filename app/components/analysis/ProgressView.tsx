@@ -105,9 +105,12 @@ export default function ProgressView({ jobId }: { jobId: string }) {
       <div className="stack gap-2" aria-live="polite">
         <h2>{job.resumeAvailable ? "Analysis paused" : stages[job.stage]}</h2>
         <div className="meta-line">
-          <span>{job.fetched.toLocaleString()} fetched</span>
+          <span>{job.fetched.toLocaleString()} of {(job.requestedComments ?? job.fetched).toLocaleString()} fetched</span>
           <span>{job.processed.toLocaleString()} processed</span>
           <span>{job.classified.toLocaleString()} classified</span>
+          {!!job.estimatedTokens && <span>{job.finishedAt ? (job.consumedTokens ?? 0) + " tokens used · " + (job.releasedTokens ?? 0) + " released" : job.reservedTokens + " tokens reserved · " + (job.estimatedConsumption ?? 0) + " estimated used"}</span>}
+          {!!job.failedComments && <span>{job.failedComments.toLocaleString()} unsuccessful</span>}
+          {job.providerRequests != null && <span>{job.providerRequests} AI requests</span>}
           {job.fetched > 0 && job.totalBatches > 0 && <span>{(job.fetched - job.classified).toLocaleString()} remaining</span>}
           {job.summaryCovered > 0 && <span>{job.summaryCovered.toLocaleString()} reviewed for summary</span>}
           {job.totalBatches > 0 && <span>Batch {job.batch} of {job.totalBatches}</span>}
@@ -124,7 +127,7 @@ export default function ProgressView({ jobId }: { jobId: string }) {
           position === index ? <LoaderCircle size={15} className="accent-text motion-safe:animate-spin" /> : <Circle size={15} />}
         {stages[key]}
       </li>)}</ol>}
-      {(job.stage === "completed" || job.stage === "partial" || (job.stage === "failed" || job.stage === "cancelled") && job.recoveryMode) && job.analysisId && <Link className="button primary w-fit" href={"/results?analysisId=" + job.analysisId}>View results <ArrowRight size={16} /></Link>}
+      {(job.stage === "completed" || job.stage === "partial" || (job.stage === "failed" || job.stage === "cancelled") && (job.recoveryMode || job.classified > 0 && job.consumedTokens != null)) && job.analysisId && <Link className="button primary w-fit" href={"/results?analysisId=" + job.analysisId}>View results <ArrowRight size={16} /></Link>}
       {!job.finishedAt && <button type="button" className="button subtle w-fit" onClick={() => void cancel()} disabled={cancelling || resuming}>{cancelling ? "Cancelling…" : "Cancel analysis"}</button>}
       {(job.stage === "failed" || job.stage === "cancelled") && !job.recoveryMode && <Link className="button w-fit" href="/analyze">Start a new analysis</Link>}
     </>}

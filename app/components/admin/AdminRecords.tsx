@@ -231,7 +231,7 @@ export function PaymentDetail({ id }: { id: string }) {
         <p className="meta-line">Cashfree payment {str(payment.cashfreePaymentId)} · {str(payment.paymentMethod)} · {displayDate(payment.createdAt)}</p>
         <p className="meta-line">Refunded {money(payment.refundedAmountInPaise)} · {number(payment.availableTokens)} order tokens available · Verified {displayDate(payment.lastVerifiedAt)}</p>
         {!!payment.refundedAmountInPaise && <p className="meta-line">{number(Math.max(0,
-          Math.floor(Number(payment.refundedAmountInPaise) * Number(payment.tokenQuantity) / Number(payment.amountInPaise)) - Number(payment.revokedTokens)))} refunded tokens unrecovered</p>}
+          Math.floor(Number(payment.refundedAmountInPaise) * Number(payment.tokenQuantity) / Number(payment.amountInPaise)) * Number(payment.creditMultiplier ?? 1) - Number(payment.revokedTokens)))} refunded tokens unrecovered</p>}
         {payment.quote != null && <details><summary>Original price and package</summary><pre className="admin-pre">{JSON.stringify(payment.quote, null, 2)}</pre></details>}
       </section>
       <div className="admin-edit-grid">

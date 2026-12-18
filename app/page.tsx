@@ -18,7 +18,7 @@ const features = [
   { icon: UsersRound, title: "Read the original discussion", description: "See the original text, author, date, likes, and replies where YouTube makes them available." },
 ];
 const steps = [
-  { title: "Add a video", description: "Paste a public YouTube link and choose up to 1,000 comments." },
+  { title: "Add a video", description: "Paste a public YouTube link and choose how many comments to analyze." },
   { title: "Follow the analysis", description: "Watch comments arrive and see each batch finish in the progress view." },
   { title: "Explore your results", description: "Move from an audience overview to the individual comments behind it." },
 ];

@@ -9,7 +9,7 @@ import { Confirmation, Loading, PageButtons, Result, Table, useAdminData } from 
 type Configuration = { version: number; settings: Platform };
 type Item = Record<string, unknown>;
 const sections: Partial<Record<AdminSection, (keyof Platform)[]>> = {
-  tokens: ["tokens"], recharge: ["packages", "pricing"], analyses: ["analysis"], categories: ["categories"],
+  tokens: ["tokens", "analysis"], recharge: ["packages", "pricing"], analyses: ["analysis"], categories: ["categories"],
   "ai-settings": ["ai"], "guest-settings": ["guest"], features: ["features"], website: ["website"], settings: ["maintenance"],
 };
 const titles: Partial<Record<keyof Platform, string>> = {
@@ -18,7 +18,8 @@ const titles: Partial<Record<keyof Platform, string>> = {
   guest: "Guest limits and report access", maintenance: "Maintenance page", website: "Website content",
 };
 const labels: Record<string, string> = {
-  welcome: "Welcome tokens", cost: "Tokens per analysis", welcomeExpiryDays: "Welcome tokens expire after (days, 0 for never)",
+  welcome: "Welcome tokens", welcomeExpiryDays: "Welcome tokens expire after (days, 0 for never)",
+  legacyConversionRatio: "Approved legacy conversion ratio (0 until decided)", rolloverMonths: "Subscription rollover months",
   maxPromotion: "Maximum promotional tokens per user", paise: "Price per token (paise)", minTokens: "Minimum custom tokens",
   maxTokens: "Maximum custom tokens", minPaise: "Minimum amount (paise)", maxPaise: "Maximum amount (paise)",
   bonus: "Bonus tokens", discountPercent: "Discount (%)", discountFrom: "Apply custom discount from this quantity",
@@ -55,7 +56,7 @@ export function AdminField({ name, value, set, fixed = false }: { name: string; 
     defaultValue={Array.isArray(value) ? value.join("\n") : ""} onChange={(event) => set(event.target.value.split(/[\n,]/).map((item) => item.trim()).filter(Boolean))} /></label>;
   if (Object.hasOwn(selectValues, name)) return <label className="field">{label}<select value={String(value)} onChange={(event) => set(event.target.value)}>
     {selectValues[name].map((option) => <option key={option}>{option}</option>)}</select></label>;
-  if (typeof value === "number") return <label className="field">{label}<input type="number" min={0} step={name === "temperature" ? "0.05" : 1}
+  if (typeof value === "number") return <label className="field">{label}<input type="number" min={0} step={name === "temperature" ? "0.05" : name.endsWith("Multiplier") || name === "usdToInr" ? "0.01" : 1}
     value={Number.isFinite(value) ? value : ""} onChange={(event) => set(event.target.valueAsNumber)} required /></label>;
   if (name === "startsAt" || name === "endsAt") {
     const raw = String(value ?? "");

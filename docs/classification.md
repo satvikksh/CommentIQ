@@ -16,7 +16,7 @@ The current OpenRouter key passed the official key check. In a controlled run ag
 
 ## Recover an existing report
 
-Open the report from the owning account or original guest session. **Retry unclassified comments** processes the unresolved comments already stored for that report. **Retry AI summary** and **Rebuild AI summary** regenerate the summary independently. The work resumes through the existing progress page or analysis worker and updates the same report. Recovery uses the original stored comments and leaves the wallet and guest allowance untouched.
+Open the report from the owning account or original guest session. **Retry unclassified comments** processes the unresolved comments already stored for that report. **Retry AI summary** and **Rebuild AI summary** regenerate the summary independently for Deep AI reports. The work resumes through the existing progress page or analysis worker and updates the same report. Paid classification recovery uses the original rate snapshot and reserves only the incremental cost of additional successful classifications. Summary-only recovery and guest recovery do not consume additional credits or guest attempts.
 
 The current feature switches and account restrictions apply when starting a recovery. A partial report keeps its original collection warning if the YouTube fetch ended early.
 

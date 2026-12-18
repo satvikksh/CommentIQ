@@ -50,6 +50,7 @@ export default async function ResultsPage({ searchParams }: { searchParams: Prom
   const categories = [...new Map([...originalDefinitions, ...platform.categories].map((category) => [category.id, category])).values()]
     .filter((category) => (category.active && !category.archived) || metrics.categoryCounts.some((row) => row.name === category.id)).sort((a, b) => a.order - b.order);
   const metadata = (report.aiMetadata ?? {}) as Record<string, unknown>;
+  const mode = (report.requestOptions as { mode?: string } | null)?.mode ?? "deep";
   const video = { ...report.video, ...report.videoSnapshot as Snapshot | null };
   const unclassified = metrics.fetched - metrics.classified;
   const canRetry = platform.features.analysis && !platform.features.maintenance;
@@ -87,7 +88,11 @@ export default async function ResultsPage({ searchParams }: { searchParams: Prom
       {report.recoveryJobId && <Link className="button w-fit" href={"/processing?jobId=" + report.recoveryJobId}>View retry progress</Link>}
     </section>
     {(access.summary || access.sentiment) && <div className="report-grid">
-      {access.summary && <section className="panel stack">
+      {mode === "advanced" && Array.isArray(metadata.trendingTopics) && <section className="panel stack">
+        <h2>Frequently discussed topics</h2>
+        <div className="flex flex-wrap gap-2">{metadata.trendingTopics.filter((topic): topic is string => typeof topic === "string").map((topic) => <span key={topic} className="pill">{topic}</span>)}</div>
+      </section>}
+      {access.summary && mode === "deep" && <section className="panel stack">
         <div className="flex items-center justify-between flex-wrap gap-2"><h2 className="flex items-center gap-2"><Sparkles size={20} aria-hidden /> AI summary</h2>{report.overallSentiment && <span className={"pill " + report.overallSentiment.toLowerCase()}>{report.overallSentiment} audience sentiment</span>}</div>
         {report.summary && <p className="comment-text">{report.summary}</p>}
         {typeof metadata.summaryEvidenceCount === "number" && <p className="meta-line">Based on {metadata.summaryEvidenceCount.toLocaleString()} of {metrics.fetched.toLocaleString()} fetched comments and the stored totals.</p>}

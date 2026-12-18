@@ -8,6 +8,7 @@ const labels: Record<string, string> = {
   WELCOME_BONUS: "Welcome bonus", WELCOME_EXPIRATION: "Welcome expiration", RECHARGE: "Recharge", ANALYSIS_RESERVATION: "Reservation",
   ANALYSIS_DEDUCTION: "Analysis used", ANALYSIS_REFUND: "Reservation released",
   REFUND_REVERSAL: "Refund reversal", ADMIN_ADJUSTMENT: "Admin adjustment",
+  SUBSCRIPTION_ALLOCATION: "Monthly allocation", CREDIT_EXPIRATION: "Credit expiration", LEGACY_CONVERSION: "Legacy conversion", PROMOTIONAL_CREDIT: "Promotional credit",
 };
 
 export function PaymentList({ rows }: {

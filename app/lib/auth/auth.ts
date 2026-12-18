@@ -31,12 +31,13 @@ export const auth = betterAuth({
     analysisRestricted: { type: "boolean", required: false, input: false, returned: false },
     rechargeRestricted: { type: "boolean", required: false, input: false, returned: false },
     welcomeTokensAtSignup: { type: "number", required: false, input: false, returned: false },
+    tokenSchemeAtSignup: { type: "number", required: false, input: false, returned: false },
     welcomeExpiryDaysAtSignup: { type: "number", required: false, input: false, returned: false },
   } },
   databaseHooks: { user: { create: { before: async (user) => {
     const settings = await getPlatform();
     if (!settings.features.registration || settings.features.maintenance) throw new APIError("FORBIDDEN", { message: "Registration is currently closed." });
-    return { data: { ...user, welcomeTokensAtSignup: settings.features.welcome ? settings.tokens.welcome : 0,
+    return { data: { ...user, tokenSchemeAtSignup: 2, welcomeTokensAtSignup: settings.features.welcome ? settings.tokens.welcome : 0,
       welcomeExpiryDaysAtSignup: settings.tokens.welcomeExpiryDays } };
   } } } },
   rateLimit: {

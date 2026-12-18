@@ -58,7 +58,7 @@ db.runCommand({
 
 ## Cashfree billing
 
-By default, a new completed analysis costs one token, new accounts receive 100 welcome tokens, and guests can complete five analyses. Administrators can change these rules in the [admin portal](docs/admin.md). Purchased tokens have no expiry.
+By default, one token covers 100 Basic comments. Advanced and Deep AI multiply the rate by 1.5 and 2.5. New analyses reserve the requested cost and settle against saved successful classifications. The Free plan allocates 50 monthly tokens, configurable welcome bonuses remain supported, and guests can complete five analyses. Purchased tokens have no expiry. Review the [tokenization and legacy wallet conversion guide](docs/tokenization.md) before deploying to an existing database.
 
 | Package | Tokens | Price |
 | --- | ---: | ---: |
@@ -90,7 +90,7 @@ Follow the [MongoDB migration](#mongodb-migration) commands on a staging copy fi
 
 Wallet creation and the welcome entry commit together. Existing accounts are migrated on their first wallet access, using the same operation as signup. The unique wallet and welcome-ledger keys prevent a second grant. Jobs started before rollout and jobs transferred from a guest session settle under the original rules.
 
-Each paid job holds the configured number of tokens atomically with enqueueing. A completed analysis settles that hold, while an incomplete, failed, cancelled, or expired analysis releases it. Cached reports and idempotent replays incur no extra deduction. Unstarted or abandoned reservations expire through the existing journaled worker or when that account next checks its balance or starts an analysis.
+Each paid job reserves the estimated comment-based cost atomically with enqueueing. Completed, partial, cancelled and expired jobs settle the cost of successfully analyzed comments available to the owner and release unused eligible reservations. Completely failed jobs consume zero credits. Cached reports and idempotent replays incur no extra deduction. Unstarted or abandoned reservations expire through the existing journaled worker or when that account next checks its balance or starts an analysis.
 
 ### Merchant Dashboard and sandbox
 

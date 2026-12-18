@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { PRICE_PER_TOKEN_PAISE, WELCOME_TOKENS } from "./billing-contract";
 import { categories, categoryLabels, DEFAULT_GUEST_ATTEMPTS } from "./analysis-contract";
+import { defaultTokenRates } from "./token-contract";
 
 const integer = (min: number, max: number) => z.number().int().min(min).max(max);
 const text = (max: number) => z.string().trim().max(max);
@@ -38,8 +39,22 @@ export const packageDefinition = z.object({
 export const platformSchema = z.object({
   features: z.object(featureFields),
   tokens: z.object({
-    welcome: integer(0, 1_000_000), cost: integer(1, 1000), welcomeExpiryDays: integer(0, 3650),
+    welcome: integer(0, 1_000_000), welcomeExpiryDays: integer(0, 3650),
     maxPromotion: integer(0, 100_000),
+    commentsPerToken: integer(1, 10000).default(100),
+    basicMultiplier: z.number().min(.01).max(25).multipleOf(.01).default(1),
+    advancedMultiplier: z.number().min(.01).max(25).multipleOf(.01).default(1.5),
+    deepMultiplier: z.number().min(.01).max(25).multipleOf(.01).default(2.5),
+    minimumAnalysisTokens: integer(0, 1000).default(1),
+    reservationExpirationMinutes: integer(5, 1440).default(1440),
+    freeMonthlyTokens: integer(0, 1_000_000).default(50),
+    starterMonthlyTokens: integer(0, 1_000_000).default(500),
+    proMonthlyTokens: integer(0, 1_000_000).default(2000),
+    businessMonthlyTokens: integer(0, 1_000_000).default(10000),
+    rolloverMonths: integer(0, 12).default(0),
+    promotionalExpiryDays: integer(0, 3650).default(0),
+    legacyConversionRatio: integer(0, 1000).default(0),
+    usdToInr: z.number().min(0).max(1000).multipleOf(.01).default(0),
   }),
   pricing: z.object({
     paise: integer(1, 10_000), minTokens: integer(1, 100_000), maxTokens: integer(1, 100_000),
@@ -53,7 +68,7 @@ export const platformSchema = z.object({
     categories: z.boolean(), summary: z.boolean(), export: z.boolean(), reports: z.boolean(),
   }),
   analysis: z.object({
-    min: integer(1, 1000), default: integer(1, 1000), max: integer(1, 1000), maxMinutes: integer(0, 1440),
+    min: integer(1, 100000), default: integer(1, 100000), max: integer(1, 100000), maxMinutes: integer(0, 1440),
     concurrent: integer(1, 30), daily: integer(0, 1000), monthly: integer(0, 10_000),
     timeoutMinutes: integer(5, 1440), replies: z.boolean(), shorts: z.boolean(), live: z.boolean(),
   }).refine((value) => value.min <= value.default && value.default <= value.max, "Comment limits must be minimum ≤ default ≤ maximum."),
@@ -103,12 +118,12 @@ export function platformDefaults(): Platform {
   const maxTokens = Math.max(minTokens, numeric(process.env.RECHARGE_MAX_TOKENS, 100_000, 100_000));
   const minPaise = Math.max(100, numeric(process.env.CASHFREE_MIN_AMOUNT_PAISE, 100, 2_147_483_647));
   return {
-    features: { ...featureDefaults }, tokens: { welcome: WELCOME_TOKENS, cost: 1, welcomeExpiryDays: 0, maxPromotion: 100_000 },
+    features: { ...featureDefaults }, tokens: { welcome: WELCOME_TOKENS, welcomeExpiryDays: 0, maxPromotion: 100_000, ...defaultTokenRates },
     pricing: { paise: PRICE_PER_TOKEN_PAISE, minTokens, maxTokens, minPaise,
       maxPaise: Math.max(minPaise, numeric(process.env.CASHFREE_MAX_AMOUNT_PAISE, 2_500_000, 2_147_483_647)),
       bonus: 0, discountPercent: 0, discountFrom: 1, paymentMethods: "", message: "" },
     guest: { attempts: DEFAULT_GUEST_ATTEMPTS, maxComments: 1000, resetDays: 0, categories: true, summary: true, export: true, reports: true },
-    analysis: { min: 1, default: 100, max: 1000, maxMinutes: 0, concurrent: 5, daily: 0, monthly: 0, timeoutMinutes: 1440,
+    analysis: { min: 1, default: 100, max: 100000, maxMinutes: 0, concurrent: 5, daily: 0, monthly: 0, timeoutMinutes: 1440,
       replies: true, shorts: true, live: true },
     ai: { primary: "", fallbacks: [], paid: false, temperature: 0.2,
       output: 4096, batch: 30, adaptive: true, concurrent: 1, retries: 2, timeoutSeconds: 19, keywords: true, topics: true, insights: true },

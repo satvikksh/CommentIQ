@@ -22,14 +22,14 @@ const customerSchema = z.object({ customer_id: z.string(), customer_phone: z.str
 export const paymentFields = {
   orderId: true, cashfreeOrderId: true, cashfreePaymentId: true, tokenQuantity: true, amountInPaise: true, currency: true,
   paymentStatus: true, paymentMethod: true, failureReason: true, createdAt: true, paidAt: true, balanceBefore: true, balanceAfter: true,
-  refundedAmountInPaise: true, revokedTokens: true, environment: true, quote: true,
+  refundedAmountInPaise: true, revokedTokens: true, environment: true, quote: true, creditMultiplier: true,
 } satisfies Prisma.PaymentTransactionSelect;
 
 export function publicPayment(payment: PaymentTransaction) {
   const { orderId, cashfreeOrderId, cashfreePaymentId, tokenQuantity, amountInPaise, currency, paymentStatus, paymentMethod,
-    failureReason, createdAt, paidAt, balanceBefore, balanceAfter, refundedAmountInPaise, revokedTokens, environment, quote } = payment;
+    failureReason, createdAt, paidAt, balanceBefore, balanceAfter, refundedAmountInPaise, revokedTokens, environment, quote, creditMultiplier } = payment;
   return { orderId, cashfreeOrderId, cashfreePaymentId, tokenQuantity, amountInPaise, currency, paymentStatus, paymentMethod,
-    failureReason, createdAt, paidAt, balanceBefore, balanceAfter, refundedAmountInPaise, revokedTokens, environment, quote };
+    failureReason, createdAt, paidAt, balanceBefore, balanceAfter, refundedAmountInPaise, revokedTokens, environment, quote, creditMultiplier };
 }
 
 export async function ownedPayment(userId: string, orderId: string) {
@@ -117,14 +117,15 @@ async function applyPayment(local: PaymentTransaction, refunds: Awaited<ReturnTy
       if (captured && captured.orderId !== payment.orderId) throw orderMismatch();
       if (!captured) await tx.cashfreeCapture.create({ data: { id, orderId: payment.orderId } });
       const before = wallet.availableBalance;
+      const quantity = payment.tokenQuantity * (payment.creditMultiplier ?? 1);
       wallet = await recordWalletChange(tx, wallet, {
-        available: payment.tokenQuantity, purchased: payment.tokenQuantity, rechargePaise: payment.amountInPaise,
-      }, { key: "recharge:" + payment.orderId, type: "RECHARGE", quantity: payment.tokenQuantity,
+        available: quantity, purchased: quantity, rechargePaise: payment.amountInPaise,
+      }, { key: "recharge:" + payment.orderId, type: "RECHARGE", quantity,
         description: "Cashfree token recharge", paymentOrderId: payment.orderId });
       payment = await tx.paymentTransaction.update({ where: { orderId: payment.orderId }, data: {
         paymentStatus: "SUCCESS", cashfreeOrderId: remote.cf_order_id, cashfreePaymentId: proof.cf_payment_id,
         paymentMethod: proof.payment_group, paidAt: new Date(proof.payment_completion_time ?? proof.payment_time ?? Date.now()),
-        balanceBefore: before, balanceAfter: wallet.availableBalance, availableTokens: payment.tokenQuantity,
+        balanceBefore: before, balanceAfter: wallet.availableBalance, availableTokens: quantity,
         failureReason: null, checkoutCustomer: null,
       } });
       await unlockCheckout(tx, payment);
@@ -227,6 +228,7 @@ async function openLocalOrder(user: Customer, selection: RechargeSelection) {
       if (!sameSelection(existing, selection)) throw new BillingProblem("This checkout key is already in use.", 409);
       return existing;
     }
+    if (wallet.tokenScheme !== 2) throw new BillingProblem("Your existing token balance needs administrator conversion before purchasing new credits.", 409, "TOKEN_MIGRATION_REQUIRED");
     if (wallet.checkoutOrderId) {
       throw new BillingProblem("You already have a pending recharge.", 409, "CHECKOUT_PENDING", wallet.checkoutOrderId);
     }

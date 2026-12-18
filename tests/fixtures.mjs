@@ -138,7 +138,7 @@ export function startFixtures(port) {
       modelsUsed.add(payload.model);
       if (!["qa/free", "qa/fallback"].includes(payload.model) || payload.provider.max_price.completion !== 0) return send({}, 400);
       const data = JSON.parse(payload.messages[1].content);
-      const completion = (content) => send({ choices: [{ finish_reason: "stop", message: { content } }] });
+      const completion = (content) => send({ model: payload.model, provider: "QA", usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, cost: 0 }, choices: [{ finish_reason: "stop", message: { content } }] });
       if (data === "Connection check") return completion(JSON.stringify({ ok: true }));
       if (data.task === "collect" || data.task === "combine") {
         for (const { text } of data.comments ?? []) evidenceCoverage.add(text);
@@ -160,7 +160,7 @@ export function startFixtures(port) {
         if (res.headersSent) return;
         if (fault) return send(fault.body ?? {}, fault.status);
         return completion(JSON.stringify({ classifications: data.comments.map(({ id }) => ({
-          id, category: "questions", sentiment: "neutral", language: "en", tags: ["automation"],
+          id, category: payload.messages[0].content.includes('"id":"questions"') ? "questions" : "neutral", sentiment: "neutral", language: "en", tags: ["automation"],
         })) }));
       }
       classificationRequests++;

@@ -20,6 +20,7 @@ const links = [
   { name: "Bookmarks", feature: "bookmarks" as const, href: "/bookmarks", icon: Bookmark },
   { name: "Reports", feature: "reports" as const, href: "/reports", icon: FileText },
   { name: "Token wallet", href: "/recharge", icon: WalletCards },
+  { name: "Token usage", href: "/tokens/usage", icon: ChartNoAxesCombined },
   { name: "Activity", href: "/dashboard/notifications", icon: Bell },
   { name: "Profile", href: "/profile", icon: UserRound },
   { name: "Support", feature: "support" as const, href: "/support", icon: Headphones },

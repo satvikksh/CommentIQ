@@ -3,6 +3,7 @@
 import AdminCharts from "./AdminCharts";
 import AdminSettings from "./AdminSettings";
 import AdminAnnouncements from "./AdminAnnouncements";
+import TokenManagement from "./TokenManagement";
 import { BulkCredit, PaymentDetail, RecordList, SupportDetail, UserDetail, WalletAdjustment } from "./AdminRecords";
 import { adminSections, type AdminSection } from "./navigation";
 
@@ -16,7 +17,7 @@ export default function AdminSectionView({ section, detail }: { section: AdminSe
     {section === "support" && (detail ? <SupportDetail id={detail} /> : <RecordList section="support" />)}
     {section === "audit-logs" && <RecordList section="audit-logs" />}
     {section === "announcements" && <AdminAnnouncements />}
-    {section === "tokens" && <><div className="admin-edit-grid"><WalletAdjustment /><BulkCredit /></div><RecordList section="users" /></>}
+    {section === "tokens" && <><TokenManagement /><div className="admin-edit-grid"><WalletAdjustment /><BulkCredit /></div><RecordList section="users" /></>}
     <AdminSettings section={section} />
   </div>;
 }

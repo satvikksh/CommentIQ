@@ -57,10 +57,10 @@ function useCheckout() {
 }
 
 export function RechargeShop({ packages, minTokens, maxTokens, minPaise, maxPaise, pricePerTokenPaise, enabled,
-  customEnabled, customDiscount, customBonus, discountFrom, analysisCost = 1, message: maintenanceMessage }: {
+  customEnabled, customDiscount, customBonus, discountFrom, commentsPerToken = 100, message: maintenanceMessage }: {
   packages: { id: string; name: string; description: string; quantity: number; amountInPaise: number; enabled: boolean; bonus: number; featured: boolean }[];
   minTokens: number; maxTokens: number; minPaise: number; maxPaise: number; pricePerTokenPaise: number; enabled: boolean;
-  customEnabled: boolean; customDiscount: number; customBonus: number; discountFrom: number; analysisCost?: number; message: string;
+  customEnabled: boolean; customDiscount: number; customBonus: number; discountFrom: number; commentsPerToken?: number; message: string;
 }) {
   const checkout = useCheckout();
   const [quantity, setQuantity] = useState("");
@@ -89,7 +89,7 @@ export function RechargeShop({ packages, minTokens, maxTokens, minPaise, maxPais
   return <section id="packages" className="stack">
     {enabled && checkout.script}
     <div className="flex items-end justify-between flex-wrap gap-2">
-      <div className="stack gap-1"><h2>Recharge packages</h2><p className="muted">One token costs {formatRupees(pricePerTokenPaise)}. A new completed video analysis uses {analysisCost} {analysisCost === 1 ? "token" : "tokens"}.</p></div>
+      <div className="stack gap-1"><h2>Recharge packages</h2><p className="muted">One token costs {formatRupees(pricePerTokenPaise)}. Analysis costs depend on comments processed, the conversion rate ({commentsPerToken} comments per token), and the selected mode.</p></div>
       <span className="meta-line"><ShieldCheck size={17} className="accent-text" aria-hidden /> Cashfree hosted checkout</span>
     </div>
     <div className="grid gap-3 md:grid-cols-3">{packages.map((item) => <article className="panel stack" key={item.id}>

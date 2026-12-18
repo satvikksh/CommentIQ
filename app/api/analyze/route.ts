@@ -6,6 +6,8 @@ import { getSessionUser } from "@/lib/auth/session";
 import { readGuest, setGuestCookie } from "@/lib/anonymousUsage";
 import { defaultOptions, insightOptions } from "@/lib/analysis-contract";
 import { extractVideoId } from "@/lib/youtube/extractVideoId";
+import { getVideo } from "@/lib/youtube/getVideo";
+import { YouTubeRequestError } from "@/lib/youtube/errors";
 import { rateAllowed, readJsonBody, requestIp, sameOrigin } from "@/lib/request-policy";
 import { analysisPrisma as prisma, databaseFailure, isPrismaValidationError, prismaValidationDetails, validationPauseMessage } from "@/lib/analysis-database";
 import { analysisDebug } from "@/lib/ai/diagnostics";
@@ -16,15 +18,19 @@ import { getWallet, publicWallet } from "@/services/token-wallet";
 import { BillingProblem } from "@/lib/billing-error";
 
 import { getPlatform } from "@/services/platform";
+import { analysisModes } from "@/lib/token-contract";
 
 export const maxDuration = 60;
 
 const requestSchema = z.object({
   url: z.string().trim().min(1).max(2048),
-  maxResults: z.coerce.number().int().min(1).max(1000).optional(),
+  maxResults: z.coerce.number().int().min(1).max(100000).optional(),
   includeReplies: z.boolean().default(false),
   options: z.array(z.enum(Object.keys(insightOptions) as [string, ...string[]])).max(8).default(defaultOptions),
   idempotencyKey: z.uuid().optional(),
+  mode: z.enum(analysisModes).optional(),
+  fresh: z.boolean().default(false),
+  maxApprovedTokens: z.number().int().min(0).max(2147483647).optional(),
 });
 
 function errorResponse(error: unknown, id?: string) {
@@ -32,6 +38,7 @@ function errorResponse(error: unknown, id?: string) {
   const cause = step ? step.cause : error;
   const jobId = step?.jobId ?? id ?? null;
   const stage = step?.stage ?? null;
+  if (cause instanceof YouTubeRequestError) return NextResponse.json({ success: false, error: cause.message, code: cause.code }, { status: cause.status });
   if (isPrismaValidationError(cause)) {
     const code = "PRISMA_VALIDATION_ERROR";
     console.error("[CommentIQ analysis] Prisma validation failed " + JSON.stringify({
@@ -100,7 +107,7 @@ export async function GET(req: NextRequest) {
     const settings = await getPlatform();
     const rules = { enabled: settings.features.analysis && !settings.features.maintenance,
       guestEnabled: settings.features.guest, registration: settings.features.registration, recharge: settings.features.recharge,
-      categorization: settings.features.categorization, sentiment: settings.features.sentiment, summary: settings.features.summary, cost: settings.tokens.cost, limit: settings.guest.attempts,
+      categorization: settings.features.categorization, sentiment: settings.features.sentiment, summary: settings.features.summary, rates: settings.tokens, limit: settings.guest.attempts,
       min: Math.min(settings.analysis.min, owner?.userId ? settings.analysis.max : settings.guest.maxComments),
       max: owner?.userId ? settings.analysis.max : Math.min(settings.guest.maxComments, settings.analysis.max),
       default: owner?.userId ? settings.analysis.default : Math.min(settings.guest.maxComments, settings.analysis.default),
@@ -134,7 +141,7 @@ export async function POST(req: NextRequest) {
   try {
     if (!sameOrigin(req)) throw new AnalysisProblem("Request origin is not allowed.", 403);
     const parsed = requestSchema.safeParse(await readJsonBody(req));
-    if (!parsed.success) throw new AnalysisProblem("Enter a valid YouTube video and a comment limit from 1 to 1,000.", 400);
+    if (!parsed.success) throw new AnalysisProblem("Enter a valid YouTube video and a comment limit from 1 to 100,000.", 400);
     const videoId = extractVideoId(parsed.data.url);
     if (!videoId) throw new AnalysisProblem("Enter a supported YouTube URL or an 11-character video ID.", 400);
     const key = req.headers.get("idempotency-key") ?? parsed.data.idempotencyKey;
@@ -155,10 +162,19 @@ export async function POST(req: NextRequest) {
         ip ? rateAllowed("analysis-ip", ip, 60, 3600) : true,
       ]);
       if (rateChecks.includes(false)) throw new AnalysisProblem("Too many new analyses. Try again in an hour.", 429, "RATE_LIMITED");
+      if (parsed.data.mode) {
+        const video = await getVideo(videoId);
+        if (video.comments === 0) throw new AnalysisProblem("This video has no public comments.", 400, "NO_COMMENTS");
+        if (video.comments !== null && parsed.data.maxResults && parsed.data.maxResults > video.comments) {
+          throw new AnalysisProblem("Choose a comment count within the available video comments.", 400, "COMMENT_LIMIT");
+        }
+      }
     }
     const job = await enqueueAnalysis(owner, {
       key, videoId, videoKind: /youtube\.com\/(shorts|live)\//i.exec(parsed.data.url)?.[1]?.toLowerCase(), maxResults: parsed.data.maxResults, includeReplies: parsed.data.includeReplies,
       options: [...new Set(parsed.data.options)].sort(),
+      mode: parsed.data.mode, fresh: parsed.data.fresh,
+      maxApprovedTokens: parsed.data.maxApprovedTokens,
     });
     return progressResponse(job);
   } catch (error) {

@@ -16,6 +16,9 @@ import { adminRoute } from "./http";
 import { checkAdminPassword } from "./session";
 import { modelCatalog, testModel, validateModels } from "./catalog";
 import { csvResponse } from "./csv";
+import { assignSubscription, convertTokenWallet, previewTokenMigration } from "@/services/token-migration";
+import { plans } from "@/lib/token-contract";
+import { adminTokenMetrics } from "@/services/token-reporting";
 
 export const settingsSections = {
   features: "features", "ai-settings": "ai", "guest-settings": "guest", analyses: "analysis",
@@ -46,9 +49,12 @@ export function adminOperations(req: NextRequest) {
     const get = req.method === "GET";
     const body = z.record(z.string(), z.unknown()).parse(input);
     const context = (reason: string) => ({ requestId, actor, reason });
-    const key = Object.hasOwn(settingsSections, section) ? settingsSections[section as keyof typeof settingsSections] : undefined;
+    const key = section === "tokens" && id === "settings" ? "tokens" : Object.hasOwn(settingsSections, section) ? settingsSections[section as keyof typeof settingsSections] : undefined;
     if (get) {
       if (section === "dashboard" || section === "reports") return adminStatistics(input);
+      if (section === "tokens" && id === "settings") return getPlatformRecord();
+      if (section === "tokens" && id === "metrics") return adminTokenMetrics();
+      if (section === "tokens" && id === "migration") return previewTokenMigration(userIdSchema.parse(body.userId));
       if (section === "users" || section === "tokens") return id ? adminUser(id, input) : listAdminUsers(input);
       if (section === "payments") {
         if (id === "export") {
@@ -120,6 +126,15 @@ export function adminOperations(req: NextRequest) {
     }
     if (req.method === "POST" && (section === "billing" || section === "tokens" || section === "payments")) {
       const operation = section === "billing" ? body.action : section === "payments" ? command : id;
+      if (section === "tokens" && operation === "migration") {
+        const draft = note.extend({ userId: userIdSchema, revision: z.number().int().nonnegative(), ratio: z.number().int().min(1).max(1000) }).parse(body);
+        await reauthenticate(body, actor);
+        return convertTokenWallet(draft.userId, draft.revision, draft.ratio, context(draft.reason));
+      }
+      if (section === "tokens" && operation === "plan") {
+        const draft = note.extend({ userId: userIdSchema, plan: z.enum(plans) }).parse(body);
+        return assignSubscription(draft.userId, draft.plan, context(draft.reason));
+      }
       if (operation === "adjust") {
         const draft = note.extend({ userId: userIdSchema, delta: z.number().int().min(-100_000).max(100_000).refine(Boolean),
           requestKey: z.uuid(), promotional: z.boolean().optional() }).parse(body);

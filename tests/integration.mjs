@@ -4,6 +4,7 @@ import { hash } from "bcryptjs";
 import { adminChecks } from "./admin.mjs";
 import { hashPassword } from "better-auth/crypto";
 import { billingChecks } from "./billing.mjs";
+import { tokenizationChecks } from "./tokenization.mjs";
 import { spawn } from "node:child_process";
 import { setTimeout as wait } from "node:timers/promises";
 import { PrismaClient } from "@prisma/client";
@@ -594,6 +595,7 @@ try {
   assert.equal((await prisma.comment.count({ where: { analysisId: id } })), 0);
   assert.equal(await prisma.comment.findUnique({ where: { id: comment.id } }), null);
   await billingChecks({ Client, prisma, finish, base, adminId, adminEmail, adminPassword, browser });
+  await tokenizationChecks({ Client, prisma, finish, base, adminId, adminEmail, adminPassword, browser });
   await adminChecks({ Client, prisma, finish, base, adminEmail, adminPassword, browser });
   const validationLog = appErrors.split("\n").find((line) => line.includes("Prisma validation failed") && line.includes(validationJobs.guest));
   assert.ok(validationLog?.includes("qaCheckpointArgument") && validationLog.includes("updateMany") && validationLog.includes("clientVersion"),

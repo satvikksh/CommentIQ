@@ -62,6 +62,16 @@ export interface JobProgress {
   retryIssue: AnalysisRetry | null;
   lastProcessedAt: string | null;
   resumeAvailable: boolean;
+  analysisMode: string | null;
+  requestedComments: number;
+  estimatedTokens: number;
+  reservedTokens: number;
+  consumedTokens: number | null;
+  releasedTokens: number | null;
+  providerRequests: number | null;
+  failedComments: number;
+  remainingComments: number;
+  estimatedConsumption: number;
   summaryCovered: number;
   recoveryMode: string | null;
 }
